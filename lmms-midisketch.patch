@@ -1,0 +1,4540 @@
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -47,6 +47,7 @@
+ 	core/MixHelpers.cpp
+ 	core/Model.cpp
+ 	core/ModelVisitor.cpp
++	core/MidiSketch.cpp
+ 	core/Note.cpp
+ 	core/NotePlayHandle.cpp
+ 	core/Oscillator.cpp
+--- a/src/gui/CMakeLists.txt
++++ b/src/gui/CMakeLists.txt
+@@ -53,6 +53,7 @@
+ 	gui/editors/AutomationEditor.cpp
+ 	gui/editors/Editor.cpp
+ 	gui/editors/PatternEditor.cpp
++	gui/editors/MidiSketchDialog.cpp
+ 	gui/editors/PianoRoll.cpp
+ 	gui/editors/PositionLine.cpp
+ 	gui/editors/Rubberband.cpp
+--- a/cmake/modules/PluginList.cmake
++++ b/cmake/modules/PluginList.cmake
+@@ -65,6 +65,7 @@
+ 	Sid
+ 	SlewDistortion
+ 	SlicerT
++	SpectralQ4
+ 	SpectrumAnalyzer
+ 	StereoEnhancer
+ 	StereoMatrix
+--- a/include/PianoRoll.h
++++ b/include/PianoRoll.h
+@@ -246,6 +246,7 @@
+ 	void fitNoteLengths(bool fill);
+ 	void reverseNotes();
+ 	void constrainNoteLengths(bool constrainMax);
++	void openMidiSketch();
+ 
+ 	void changeSnapMode();
+ 
+--- a/src/gui/editors/PianoRoll.cpp
++++ b/src/gui/editors/PianoRoll.cpp
+@@ -63,6 +63,7 @@
+ #include "lmms_math.h"
+ #include "MainWindow.h"
+ #include "MidiClip.h"
++#include "MidiSketchDialog.h"
+ #include "PatternStore.h"
+ #include "PianoView.h"
+ #include "PositionLine.h"
+@@ -808,6 +809,216 @@
+ 	Engine::getSong()->setModified();
+ }
+ 
++void PianoRoll::openMidiSketch()
++{
++	if (!hasValidMidiClip()) { return; }
++
++	auto mapLmmsScale = [](const QString& name) -> midisketch::ScaleType {
++		const QString lower = name.toLower();
++		if (lower.contains("harmonic minor")) { return midisketch::ScaleType::HarmonicMinor; }
++		if (lower.contains("melodic minor")) { return midisketch::ScaleType::MelodicMinor; }
++		if (lower.contains("pentatonic") && lower.contains("minor")) { return midisketch::ScaleType::MinorPentatonic; }
++		if (lower.contains("pentatonic") && lower.contains("major")) { return midisketch::ScaleType::MajorPentatonic; }
++		if (lower.contains("blues")) { return midisketch::ScaleType::Blues; }
++		if (lower.contains("dorian")) { return midisketch::ScaleType::Dorian; }
++		if (lower.contains("phrygian")) { return midisketch::ScaleType::Phrygian; }
++		if (lower.contains("lydian")) { return midisketch::ScaleType::Lydian; }
++		if (lower.contains("mixolydian")) { return midisketch::ScaleType::Mixolydian; }
++		if (lower.contains("major")) { return midisketch::ScaleType::Major; }
++		if (lower.contains("chromatic")) { return midisketch::ScaleType::Chromatic; }
++		return midisketch::ScaleType::NaturalMinor;
++	};
++
++	const int initialRoot = (m_keyModel.value() > 0) ? ((m_keyModel.value() - 1) % 12) : 0;
++	const auto initialScale = mapLmmsScale(m_scaleModel.currentText());
++
++	auto* dialog = new MidiSketchDialog(initialRoot, initialScale, isSelection(), this);
++	dialog->setAttribute(Qt::WA_DeleteOnClose);
++
++	auto toSketchNotes = [](const NoteVector& src) {
++		std::vector<midisketch::SketchNote> out;
++		out.reserve(src.size());
++		for (const Note* n : src)
++		{
++			out.push_back(midisketch::SketchNote{
++				static_cast<int>(n->pos()),
++				static_cast<int>(n->length()),
++				n->key(),
++				static_cast<int>(n->getVolume()),
++				static_cast<int>(n->getPanning())
++			});
++		}
++		return out;
++	};
++
++	auto commitGeneratedNotes = [this](const std::vector<midisketch::SketchNote>& generated,
++									midisketch::ApplyMode applyMode) {
++		if (!hasValidMidiClip() || generated.empty()) { return; }
++		m_midiClip->addJournalCheckPoint();
++
++		NoteVector selected = getSelectedNotes();
++		int offsetTick = 0;
++
++		if (applyMode == midisketch::ApplyMode::ReplaceClip)
++		{
++			m_midiClip->clearNotes();
++		}
++		else if (applyMode == midisketch::ApplyMode::ReplaceSelection && !selected.empty())
++		{
++			auto bounds = boundsForNotes(selected);
++			if (bounds.has_value())
++			{
++				offsetTick = static_cast<int>(bounds->start);
++			}
++			for (Note* n : selected)
++			{
++				m_midiClip->removeNote(n);
++			}
++		}
++
++		for (const auto& sn : generated)
++		{
++			Note newNote(
++				TimePos(std::max(1, sn.length)),
++				TimePos(std::max(0, sn.pos + offsetTick)),
++				midisketch::clampMidiKey(sn.key),
++				static_cast<volume_t>(midisketch::clampVolume(sn.volume)),
++				static_cast<panning_t>(std::clamp(sn.panning, -100, 100))
++			);
++			m_midiClip->addNote(newNote, false);
++		}
++
++		m_midiClip->rearrangeAllNotes();
++		m_midiClip->updateLength();
++		update();
++		getGUI()->songEditor()->update();
++		Engine::getSong()->setModified();
++	};
++
++	auto applyTransform = [this, &toSketchNotes](auto&& transformFn) {
++		if (!hasValidMidiClip()) { return; }
++		const NoteVector selected = getSelectedNotes();
++		const bool hadSelection = !selected.empty();
++		const NoteVector target = hadSelection ? selected : m_midiClip->notes();
++		if (target.empty()) { return; }
++
++		m_midiClip->addJournalCheckPoint();
++		auto sketch = toSketchNotes(target);
++		transformFn(sketch);
++
++		if (hadSelection)
++		{
++			for (Note* n : selected)
++			{
++				m_midiClip->removeNote(n);
++			}
++		}
++		else
++		{
++			m_midiClip->clearNotes();
++		}
++
++		for (const auto& sn : sketch)
++		{
++			Note newNote(
++				TimePos(std::max(1, sn.length)),
++				TimePos(std::max(0, sn.pos)),
++				midisketch::clampMidiKey(sn.key),
++				static_cast<volume_t>(midisketch::clampVolume(sn.volume)),
++				static_cast<panning_t>(std::clamp(sn.panning, -100, 100))
++			);
++			if (hadSelection)
++			{
++				newNote.setSelected(true);
++			}
++			m_midiClip->addNote(newNote, false);
++		}
++
++		m_midiClip->rearrangeAllNotes();
++		m_midiClip->updateLength();
++		update();
++		getGUI()->songEditor()->update();
++		Engine::getSong()->setModified();
++	};
++
++	connect(dialog, &MidiSketchDialog::generateChordsRequested, this,
++		[commitGeneratedNotes](const midisketch::ChordProgressionParams& params, midisketch::ApplyMode applyMode) {
++			const auto notes = midisketch::generateChordProgression(params, TimePos::ticksPerBar());
++			commitGeneratedNotes(notes, applyMode);
++		});
++
++	connect(dialog, &MidiSketchDialog::generateMelodyRequested, this,
++		[this, toSketchNotes, commitGeneratedNotes](const midisketch::MelodySketchParams& params,
++													 bool followClipChords,
++													 midisketch::ApplyMode applyMode) {
++			std::vector<midisketch::SketchNote> guide;
++			if (followClipChords && hasValidMidiClip())
++			{
++				guide = toSketchNotes(m_midiClip->notes());
++			}
++			const auto notes = midisketch::generateMelodySketch(params, guide, TimePos::ticksPerBar());
++			commitGeneratedNotes(notes, applyMode);
++		});
++
++	connect(dialog, &MidiSketchDialog::humanizeRequested, this,
++		[applyTransform](const midisketch::HumanizeParams& params) {
++			applyTransform([params](std::vector<midisketch::SketchNote>& sketch) {
++				midisketch::humanizeNotes(sketch, params);
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::chopRequested, this,
++		[applyTransform](midisketch::ChopDivision div) {
++			applyTransform([div](std::vector<midisketch::SketchNote>& sketch) {
++				sketch = midisketch::chopNotes(sketch, div, TimePos::ticksPerBar());
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::invertRequested, this,
++		[applyTransform](int rootPc, midisketch::ScaleType scale) {
++			applyTransform([rootPc, scale](std::vector<midisketch::SketchNote>& sketch) {
++				if (sketch.empty()) { return; }
++				int sum = 0;
++				for (const auto& n : sketch) { sum += n.key; }
++				const int anchor = sum / static_cast<int>(sketch.size());
++				midisketch::invertNotes(sketch, anchor, rootPc, scale);
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::retrogradeRequested, this,
++		[applyTransform]() {
++			applyTransform([](std::vector<midisketch::SketchNote>& sketch) {
++				midisketch::retrogradeNotes(sketch);
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::legatoRequested, this,
++		[this, applyTransform]() {
++			const int endTick = hasValidMidiClip() ? static_cast<int>(m_midiClip->length()) : -1;
++			applyTransform([endTick](std::vector<midisketch::SketchNote>& sketch) {
++				midisketch::legatoNotes(sketch, endTick);
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::randomizeVelocityRequested, this,
++		[applyTransform](int minVol, int maxVol, uint32_t seed) {
++			applyTransform([minVol, maxVol, seed](std::vector<midisketch::SketchNote>& sketch) {
++				midisketch::randomizeVelocity(sketch, minVol, maxVol, seed);
++			});
++		});
++
++	connect(dialog, &MidiSketchDialog::octaveBounceRequested, this,
++		[applyTransform](float probability, int deltaOctaves, uint32_t seed) {
++			applyTransform([probability, deltaOctaves, seed](std::vector<midisketch::SketchNote>& sketch) {
++				midisketch::octaveBounce(sketch, probability, deltaOctaves, seed);
++			});
++		});
++
++	dialog->show();
++	dialog->raise();
++	dialog->activateWindow();
++}
++
+ 
+ void PianoRoll::loadMarkedSemiTones(const QDomElement & de)
+ {
+@@ -5317,7 +5528,19 @@
+ 	noteToolsButton->addAction(maxLengthAction);
+ 	noteToolsButton->addAction(reverseAction);
+ 
++	auto midiSketchAction = new QAction(embed::getIconPixmap("arp_random"), tr("MIDISketch..."), this);
++	midiSketchAction->setToolTip(tr("Open MIDISketch composition & transform assistant (Ctrl+Shift+M)"));
++	midiSketchAction->setShortcut(keySequence(Qt::CTRL, Qt::SHIFT, Qt::Key_M));
++	connect(midiSketchAction, &QAction::triggered, m_editor, &PianoRoll::openMidiSketch);
++	noteToolsButton->addAction(midiSketchAction);
++
++	auto midiSketchButton = new QToolButton(m_toolBar);
++	midiSketchButton->setDefaultAction(midiSketchAction);
++	midiSketchButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
++	midiSketchButton->setText(tr("MIDISketch"));
++
+ 	notesActionsToolBar->addWidget(noteToolsButton);
++	notesActionsToolBar->addWidget(midiSketchButton);
+ 
+ 	addToolBarBreak();
+ 
+--- a/include/MidiSketch.h
++++ b/include/MidiSketch.h
+@@ -0,0 +1,199 @@
++/*
++ * MidiSketch.h - pure C++17 composition and MIDI sketching engine for Piano Roll
++ *
++ * Copyright (c) 2026 LMMS MIDISketch Contributors
++ *
++ * This file is part of LMMS - https://lmms.io
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program (see COPYING); if not, write to the
++ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301 USA.
++ *
++ */
++
++#ifndef LMMS_MIDISKETCH_H
++#define LMMS_MIDISKETCH_H
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++#if !defined(MIDISKETCH_STANDALONE) && defined(__has_include)
++#if __has_include("lmms_export.h")
++#include "lmms_export.h"
++#define MIDISKETCH_API LMMS_EXPORT
++#else
++#define MIDISKETCH_API
++#endif
++#else
++#define MIDISKETCH_API
++#endif
++
++namespace lmms::midisketch
++{
++
++constexpr int kDefaultTicksPerBar = 192;
++constexpr int kMinMidiKey = 0;
++constexpr int kMaxMidiKey = 127;
++constexpr int kMinLmmsVolume = 0;
++constexpr int kMaxLmmsVolume = 200;
++constexpr int kDefaultLmmsVolume = 100;
++
++struct SketchNote
++{
++	int pos = 0;
++	int length = 12;
++	int key = 60;
++	int volume = kDefaultLmmsVolume;
++	int panning = 0;
++};
++
++enum class ScaleType
++{
++	Major = 0,
++	NaturalMinor,
++	HarmonicMinor,
++	MelodicMinor,
++	Dorian,
++	Phrygian,
++	Lydian,
++	Mixolydian,
++	MinorPentatonic,
++	MajorPentatonic,
++	Blues,
++	Chromatic
++};
++
++enum class ChordType
++{
++	Triad = 0,
++	Seventh,
++	Sus2,
++	Sus4,
++	Power,
++	Add9
++};
++
++enum class ProgressionPreset
++{
++	Pop = 0,           // I - V - vi - IV
++	DarkTrap,          // i - VI - VII - i
++	ClassicMinor,      // i - iv - v - i
++	NeoSoul,           // ii - V - I - vi
++	Sad,               // i - VI - III - VII
++	Epic,              // vi - IV - I - V
++	PhrygianDark,      // i - II - i - VII
++	DorianGroove       // i - IV - i - IV
++};
++
++enum class SketchMode
++{
++	Melody = 0,
++	Bassline,
++	Arp,
++	CounterMelody
++};
++
++enum class ApplyMode
++{
++	Append = 0,
++	ReplaceClip,
++	ReplaceSelection
++};
++
++enum class ChopDivision
++{
++	Eighth = 0,
++	Sixteenth,
++	ThirtySecond,
++	EighthTriplet,
++	SixteenthTriplet
++};
++
++struct ChordProgressionParams
++{
++	int rootPitchClass = 0; // 0 = C ... 11 = B
++	ScaleType scale = ScaleType::NaturalMinor;
++	ProgressionPreset preset = ProgressionPreset::DarkTrap;
++	ChordType chordType = ChordType::Triad;
++	int bars = 4;
++	int octave = 4;
++	bool voiceLeading = true;
++	int strumTicks = 0;
++	int velocity = kDefaultLmmsVolume;
++	uint32_t seed = 1337u;
++};
++
++struct MelodySketchParams
++{
++	int rootPitchClass = 0;
++	ScaleType scale = ScaleType::NaturalMinor;
++	SketchMode mode = SketchMode::Melody;
++	int bars = 4;
++	int octave = 5;
++	float density = 0.65f;
++	float syncopation = 0.35f;
++	int leapRange = 7;
++	int noteLengthTicks = 24;
++	int velocity = kDefaultLmmsVolume;
++	uint32_t seed = 42u;
++};
++
++struct HumanizeParams
++{
++	int timingJitterTicks = 4;
++	int velocityJitter = 16;
++	uint32_t seed = 777u;
++};
++
++// Scale & music-theory helpers
++MIDISKETCH_API const std::vector<int>& scaleIntervals(ScaleType scale);
++MIDISKETCH_API const std::vector<int>& progressionDegrees(ProgressionPreset preset);
++MIDISKETCH_API const char* scaleName(ScaleType scale);
++MIDISKETCH_API const char* chordTypeName(ChordType type);
++MIDISKETCH_API const char* progressionPresetName(ProgressionPreset preset);
++
++MIDISKETCH_API int clampMidiKey(int key);
++MIDISKETCH_API int clampVolume(int vol);
++MIDISKETCH_API bool isPitchInScale(int midiKey, int rootPitchClass, ScaleType scale);
++MIDISKETCH_API int snapKeyToScale(int midiKey, int rootPitchClass, ScaleType scale);
++MIDISKETCH_API int degreeToPitch(int degree, int rootPitchClass, ScaleType scale, int octave);
++MIDISKETCH_API std::vector<int> buildChord(int degree, int rootPitchClass, ScaleType scale, int octave, ChordType type);
++MIDISKETCH_API std::vector<int> applyVoiceLeading(const std::vector<int>& prevChord, std::vector<int> currentChord);
++
++// Generators
++MIDISKETCH_API std::vector<SketchNote> generateChordProgression(const ChordProgressionParams& params,
++	int ticksPerBar = kDefaultTicksPerBar);
++
++MIDISKETCH_API std::vector<SketchNote> generateMelodySketch(const MelodySketchParams& params,
++	const std::vector<SketchNote>& guideChords = {},
++	int ticksPerBar = kDefaultTicksPerBar);
++
++// Undo-friendly MIDI polish / transformation tools
++MIDISKETCH_API void humanizeNotes(std::vector<SketchNote>& notes, const HumanizeParams& params);
++MIDISKETCH_API std::vector<SketchNote> chopNotes(const std::vector<SketchNote>& notes, ChopDivision div,
++	int ticksPerBar = kDefaultTicksPerBar);
++MIDISKETCH_API void invertNotes(std::vector<SketchNote>& notes, int anchorKey, int rootPitchClass, ScaleType scale);
++MIDISKETCH_API void retrogradeNotes(std::vector<SketchNote>& notes);
++MIDISKETCH_API void legatoNotes(std::vector<SketchNote>& notes, int clipEndTick = -1);
++MIDISKETCH_API void randomizeVelocity(std::vector<SketchNote>& notes, int minVol, int maxVol, uint32_t seed);
++MIDISKETCH_API void octaveBounce(std::vector<SketchNote>& notes, float probability, int deltaOctaves, uint32_t seed);
++
++} // namespace lmms::midisketch
++
++#endif // LMMS_MIDISKETCH_H
+--- a/include/MidiSketchDialog.h
++++ b/include/MidiSketchDialog.h
+@@ -0,0 +1,108 @@
++/*
++ * MidiSketchDialog.h - non-destructive MIDISketch dialog for Piano Roll
++ *
++ * Copyright (c) 2026 LMMS MIDISketch Contributors
++ *
++ * This file is part of LMMS - https://lmms.io
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program (see COPYING); if not, write to the
++ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301 USA.
++ *
++ */
++
++#ifndef LMMS_GUI_MIDISKETCH_DIALOG_H
++#define LMMS_GUI_MIDISKETCH_DIALOG_H
++
++#include <QDialog>
++#include <vector>
++
++#include "MidiSketch.h"
++
++class QCheckBox;
++class QComboBox;
++class QDoubleSpinBox;
++class QSpinBox;
++
++namespace lmms::gui
++{
++
++class MidiSketchDialog : public QDialog
++{
++	Q_OBJECT
++
++public:
++	explicit MidiSketchDialog(int initialRootPc,
++		midisketch::ScaleType initialScale,
++		bool hasSelection,
++		QWidget* parent = nullptr);
++
++signals:
++	void generateChordsRequested(const lmms::midisketch::ChordProgressionParams& params,
++		lmms::midisketch::ApplyMode applyMode);
++	void generateMelodyRequested(const lmms::midisketch::MelodySketchParams& params,
++		bool followClipChords,
++		lmms::midisketch::ApplyMode applyMode);
++	void humanizeRequested(const lmms::midisketch::HumanizeParams& params);
++	void chopRequested(lmms::midisketch::ChopDivision division);
++	void invertRequested(int rootPitchClass, lmms::midisketch::ScaleType scale);
++	void retrogradeRequested();
++	void legatoRequested();
++	void randomizeVelocityRequested(int minVol, int maxVol, uint32_t seed);
++	void octaveBounceRequested(float probability, int deltaOctaves, uint32_t seed);
++
++private:
++	midisketch::ApplyMode currentApplyMode() const;
++	midisketch::ScaleType currentScale() const;
++	int currentRootPitchClass() const;
++	uint32_t randomSeed();
++
++	QComboBox* m_rootCombo = nullptr;
++	QComboBox* m_scaleCombo = nullptr;
++	QComboBox* m_applyModeCombo = nullptr;
++
++	// Chords tab
++	QComboBox* m_presetCombo = nullptr;
++	QComboBox* m_chordTypeCombo = nullptr;
++	QSpinBox* m_chordBarsSpin = nullptr;
++	QSpinBox* m_chordOctaveSpin = nullptr;
++	QCheckBox* m_voiceLeadingCheck = nullptr;
++	QSpinBox* m_strumSpin = nullptr;
++	QSpinBox* m_chordVelSpin = nullptr;
++
++	// Melody / Bass / Arp tab
++	QComboBox* m_modeCombo = nullptr;
++	QSpinBox* m_melodyBarsSpin = nullptr;
++	QSpinBox* m_melodyOctaveSpin = nullptr;
++	QDoubleSpinBox* m_densitySpin = nullptr;
++	QDoubleSpinBox* m_syncopationSpin = nullptr;
++	QSpinBox* m_leapSpin = nullptr;
++	QComboBox* m_noteLenCombo = nullptr;
++	QSpinBox* m_melodyVelSpin = nullptr;
++	QCheckBox* m_followChordsCheck = nullptr;
++	QSpinBox* m_seedSpin = nullptr;
++
++	// Polish / Transform tab
++	QSpinBox* m_humanizeTimeSpin = nullptr;
++	QSpinBox* m_humanizeVelSpin = nullptr;
++	QComboBox* m_chopDivCombo = nullptr;
++	QSpinBox* m_randMinVelSpin = nullptr;
++	QSpinBox* m_randMaxVelSpin = nullptr;
++	QDoubleSpinBox* m_bounceProbSpin = nullptr;
++	QSpinBox* m_bounceOctSpin = nullptr;
++};
++
++} // namespace lmms::gui
++
++#endif // LMMS_GUI_MIDISKETCH_DIALOG_H
+--- a/src/core/MidiSketch.cpp
++++ b/src/core/MidiSketch.cpp
+@@ -0,0 +1,637 @@
++/*
++ * MidiSketch.cpp - implementation of pure C++17 MIDISketch engine
++ *
++ * Copyright (c) 2026 LMMS MIDISketch Contributors
++ *
++ * This file is part of LMMS - https://lmms.io
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program (see COPYING); if not, write to the
++ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301 USA.
++ *
++ */
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef _USE_MATH_DEFINES
++#define _USE_MATH_DEFINES
++#endif
++
++#include "MidiSketch.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <random>
++
++namespace lmms::midisketch
++{
++
++namespace
++{
++
++int positiveMod(int value, int mod)
++{
++	int r = value % mod;
++	return (r < 0) ? (r + mod) : r;
++}
++
++int divisionTicks(ChopDivision div, int ticksPerBar)
++{
++	switch (div)
++	{
++	case ChopDivision::Eighth: return std::max(1, ticksPerBar / 8);
++	case ChopDivision::Sixteenth: return std::max(1, ticksPerBar / 16);
++	case ChopDivision::ThirtySecond: return std::max(1, ticksPerBar / 32);
++	case ChopDivision::EighthTriplet: return std::max(1, ticksPerBar / 12);
++	case ChopDivision::SixteenthTriplet: return std::max(1, ticksPerBar / 24);
++	}
++	return std::max(1, ticksPerBar / 16);
++}
++
++std::vector<int> extractActiveChordPitchesAt(const std::vector<SketchNote>& guideChords, int tick)
++{
++	std::vector<int> pitches;
++	for (const auto& n : guideChords)
++	{
++		if (n.pos <= tick && tick < n.pos + n.length)
++		{
++			pitches.push_back(n.key);
++		}
++	}
++	std::sort(pitches.begin(), pitches.end());
++	pitches.erase(std::unique(pitches.begin(), pitches.end()), pitches.end());
++	return pitches;
++}
++
++} // namespace
++
++const std::vector<int>& scaleIntervals(ScaleType scale)
++{
++	static const std::vector<int> kMajor{0, 2, 4, 5, 7, 9, 11};
++	static const std::vector<int> kNaturalMinor{0, 2, 3, 5, 7, 8, 10};
++	static const std::vector<int> kHarmonicMinor{0, 2, 3, 5, 7, 8, 11};
++	static const std::vector<int> kMelodicMinor{0, 2, 3, 5, 7, 9, 11};
++	static const std::vector<int> kDorian{0, 2, 3, 5, 7, 9, 10};
++	static const std::vector<int> kPhrygian{0, 1, 3, 5, 7, 8, 10};
++	static const std::vector<int> kLydian{0, 2, 4, 6, 7, 9, 11};
++	static const std::vector<int> kMixolydian{0, 2, 4, 5, 7, 9, 10};
++	static const std::vector<int> kMinorPentatonic{0, 3, 5, 7, 10};
++	static const std::vector<int> kMajorPentatonic{0, 2, 4, 7, 9};
++	static const std::vector<int> kBlues{0, 3, 5, 6, 7, 10};
++	static const std::vector<int> kChromatic{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
++
++	switch (scale)
++	{
++	case ScaleType::Major: return kMajor;
++	case ScaleType::NaturalMinor: return kNaturalMinor;
++	case ScaleType::HarmonicMinor: return kHarmonicMinor;
++	case ScaleType::MelodicMinor: return kMelodicMinor;
++	case ScaleType::Dorian: return kDorian;
++	case ScaleType::Phrygian: return kPhrygian;
++	case ScaleType::Lydian: return kLydian;
++	case ScaleType::Mixolydian: return kMixolydian;
++	case ScaleType::MinorPentatonic: return kMinorPentatonic;
++	case ScaleType::MajorPentatonic: return kMajorPentatonic;
++	case ScaleType::Blues: return kBlues;
++	case ScaleType::Chromatic: return kChromatic;
++	}
++	return kNaturalMinor;
++}
++
++const std::vector<int>& progressionDegrees(ProgressionPreset preset)
++{
++	// 0-based scale degrees
++	static const std::vector<int> kPop{0, 4, 5, 3};          // I - V - vi - IV
++	static const std::vector<int> kDarkTrap{0, 5, 6, 0};     // i - VI - VII - i
++	static const std::vector<int> kClassicMinor{0, 3, 4, 0}; // i - iv - v - i
++	static const std::vector<int> kNeoSoul{1, 4, 0, 5};      // ii - V - I - vi
++	static const std::vector<int> kSad{0, 5, 2, 6};          // i - VI - III - VII
++	static const std::vector<int> kEpic{5, 3, 0, 4};         // vi - IV - I - V
++	static const std::vector<int> kPhrygianDark{0, 1, 0, 6}; // i - II - i - VII
++	static const std::vector<int> kDorianGroove{0, 3, 0, 3}; // i - IV - i - IV
++
++	switch (preset)
++	{
++	case ProgressionPreset::Pop: return kPop;
++	case ProgressionPreset::DarkTrap: return kDarkTrap;
++	case ProgressionPreset::ClassicMinor: return kClassicMinor;
++	case ProgressionPreset::NeoSoul: return kNeoSoul;
++	case ProgressionPreset::Sad: return kSad;
++	case ProgressionPreset::Epic: return kEpic;
++	case ProgressionPreset::PhrygianDark: return kPhrygianDark;
++	case ProgressionPreset::DorianGroove: return kDorianGroove;
++	}
++	return kDarkTrap;
++}
++
++const char* scaleName(ScaleType scale)
++{
++	switch (scale)
++	{
++	case ScaleType::Major: return "Major";
++	case ScaleType::NaturalMinor: return "Natural Minor";
++	case ScaleType::HarmonicMinor: return "Harmonic Minor";
++	case ScaleType::MelodicMinor: return "Melodic Minor";
++	case ScaleType::Dorian: return "Dorian";
++	case ScaleType::Phrygian: return "Phrygian";
++	case ScaleType::Lydian: return "Lydian";
++	case ScaleType::Mixolydian: return "Mixolydian";
++	case ScaleType::MinorPentatonic: return "Minor Pentatonic";
++	case ScaleType::MajorPentatonic: return "Major Pentatonic";
++	case ScaleType::Blues: return "Blues";
++	case ScaleType::Chromatic: return "Chromatic";
++	}
++	return "Natural Minor";
++}
++
++const char* chordTypeName(ChordType type)
++{
++	switch (type)
++	{
++	case ChordType::Triad: return "Triad";
++	case ChordType::Seventh: return "7th";
++	case ChordType::Sus2: return "Sus2";
++	case ChordType::Sus4: return "Sus4";
++	case ChordType::Power: return "Power (5th)";
++	case ChordType::Add9: return "Add9";
++	}
++	return "Triad";
++}
++
++const char* progressionPresetName(ProgressionPreset preset)
++{
++	switch (preset)
++	{
++	case ProgressionPreset::Pop: return "Pop (I-V-vi-IV)";
++	case ProgressionPreset::DarkTrap: return "Dark Trap (i-VI-VII-i)";
++	case ProgressionPreset::ClassicMinor: return "Classic Minor (i-iv-v-i)";
++	case ProgressionPreset::NeoSoul: return "Neo-Soul (ii7-V7-Imaj7-vi)";
++	case ProgressionPreset::Sad: return "Sad (i-VI-III-VII)";
++	case ProgressionPreset::Epic: return "Epic (vi-IV-I-V)";
++	case ProgressionPreset::PhrygianDark: return "Phrygian Dark (i-II-i-VII)";
++	case ProgressionPreset::DorianGroove: return "Dorian Groove (i-IV-i-IV)";
++	}
++	return "Dark Trap (i-VI-VII-i)";
++}
++
++int clampMidiKey(int key)
++{
++	return std::clamp(key, kMinMidiKey, kMaxMidiKey);
++}
++
++int clampVolume(int vol)
++{
++	return std::clamp(vol, kMinLmmsVolume, kMaxLmmsVolume);
++}
++
++bool isPitchInScale(int midiKey, int rootPitchClass, ScaleType scale)
++{
++	const int root = positiveMod(rootPitchClass, 12);
++	const int pc = positiveMod(midiKey - root, 12);
++	const auto& intervals = scaleIntervals(scale);
++	return std::find(intervals.begin(), intervals.end(), pc) != intervals.end();
++}
++
++int snapKeyToScale(int midiKey, int rootPitchClass, ScaleType scale)
++{
++	midiKey = clampMidiKey(midiKey);
++	if (isPitchInScale(midiKey, rootPitchClass, scale))
++	{
++		return midiKey;
++	}
++	for (int offset = 1; offset <= 6; ++offset)
++	{
++		if (midiKey - offset >= kMinMidiKey && isPitchInScale(midiKey - offset, rootPitchClass, scale))
++		{
++			return midiKey - offset;
++		}
++		if (midiKey + offset <= kMaxMidiKey && isPitchInScale(midiKey + offset, rootPitchClass, scale))
++		{
++			return midiKey + offset;
++		}
++	}
++	return midiKey;
++}
++
++int degreeToPitch(int degree, int rootPitchClass, ScaleType scale, int octave)
++{
++	const auto& intervals = scaleIntervals(scale);
++	const int n = static_cast<int>(intervals.size());
++	const int wrappedDegree = positiveMod(degree, n);
++	const int octaveShift = (degree >= 0) ? (degree / n) : ((degree - n + 1) / n);
++	const int root = positiveMod(rootPitchClass, 12);
++	// LMMS note numbering: Octave_4 + C == 4 * 12 + 0 = 48 (or MIDI C4=60 depending on convention;
++	// here octave=4 -> 4*12 + root = 48 matches LMMS Note::operator+(Octave, Key)).
++	const int key = (octave + octaveShift) * 12 + root + intervals[static_cast<std::size_t>(wrappedDegree)];
++	return clampMidiKey(key);
++}
++
++std::vector<int> buildChord(int degree, int rootPitchClass, ScaleType scale, int octave, ChordType type)
++{
++	std::vector<int> offsets;
++	switch (type)
++	{
++	case ChordType::Triad: offsets = {0, 2, 4}; break;
++	case ChordType::Seventh: offsets = {0, 2, 4, 6}; break;
++	case ChordType::Sus2: offsets = {0, 1, 4}; break;
++	case ChordType::Sus4: offsets = {0, 3, 4}; break;
++	case ChordType::Power: offsets = {0, 4, 7}; break;
++	case ChordType::Add9: offsets = {0, 2, 4, 8}; break;
++	}
++
++	std::vector<int> chord;
++	chord.reserve(offsets.size());
++	for (int off : offsets)
++	{
++		chord.push_back(degreeToPitch(degree + off, rootPitchClass, scale, octave));
++	}
++	std::sort(chord.begin(), chord.end());
++	chord.erase(std::unique(chord.begin(), chord.end()), chord.end());
++	return chord;
++}
++
++std::vector<int> applyVoiceLeading(const std::vector<int>& prevChord, std::vector<int> currentChord)
++{
++	if (prevChord.empty() || currentChord.empty())
++	{
++		return currentChord;
++	}
++
++	double prevCenter = 0.0;
++	for (int p : prevChord)
++	{
++		prevCenter += static_cast<double>(p);
++	}
++	prevCenter /= static_cast<double>(prevChord.size());
++
++	// Shift each chord tone by octaves to minimize distance to previous chord center
++	for (int& p : currentChord)
++	{
++		int best = p;
++		double bestDist = std::abs(static_cast<double>(p) - prevCenter);
++		for (int shift : {-24, -12, 12, 24})
++		{
++			const int cand = p + shift;
++			if (cand < kMinMidiKey || cand > kMaxMidiKey)
++			{
++				continue;
++			}
++			const double d = std::abs(static_cast<double>(cand) - prevCenter);
++			if (d < bestDist)
++			{
++				bestDist = d;
++				best = cand;
++			}
++		}
++		p = best;
++	}
++
++	std::sort(currentChord.begin(), currentChord.end());
++	return currentChord;
++}
++
++std::vector<SketchNote> generateChordProgression(const ChordProgressionParams& params, int ticksPerBar)
++{
++	ticksPerBar = std::max(16, ticksPerBar);
++	const int bars = std::clamp(params.bars, 1, 16);
++	const auto& degrees = progressionDegrees(params.preset);
++	const int baseVol = clampVolume(params.velocity);
++
++	std::vector<SketchNote> out;
++	std::vector<int> prevChord;
++	const int strum = std::max(0, params.strumTicks);
++
++	for (int bar = 0; bar < bars; ++bar)
++	{
++		const int degree = degrees[static_cast<std::size_t>(bar % static_cast<int>(degrees.size()))];
++		std::vector<int> chord = buildChord(degree, params.rootPitchClass, params.scale, params.octave, params.chordType);
++		if (params.voiceLeading && !prevChord.empty())
++		{
++			chord = applyVoiceLeading(prevChord, chord);
++		}
++		prevChord = chord;
++
++		const int barStart = bar * ticksPerBar;
++		for (std::size_t i = 0; i < chord.size(); ++i)
++		{
++			const int noteStart = barStart + static_cast<int>(i) * strum;
++			const int noteLen = std::max(6, ticksPerBar - static_cast<int>(i) * strum);
++			const int velAccent = (i == 0) ? std::min(kMaxLmmsVolume, baseVol + 6) : baseVol;
++			out.push_back(SketchNote{noteStart, noteLen, chord[i], velAccent, 0});
++		}
++	}
++
++	return out;
++}
++
++std::vector<SketchNote> generateMelodySketch(const MelodySketchParams& params,
++	const std::vector<SketchNote>& guideChords,
++	int ticksPerBar)
++{
++	ticksPerBar = std::max(16, ticksPerBar);
++	const int bars = std::clamp(params.bars, 1, 16);
++	const int totalTicks = bars * ticksPerBar;
++	const float density = std::clamp(params.density, 0.05f, 1.0f);
++	const float syncopation = std::clamp(params.syncopation, 0.0f, 1.0f);
++	const int leapRange = std::clamp(params.leapRange, 1, 24);
++	const int baseVol = clampVolume(params.velocity);
++
++	std::mt19937 rng(params.seed);
++	std::uniform_real_distribution<float> prob(0.0f, 1.0f);
++	std::uniform_int_distribution<int> stepDir(-leapRange, leapRange);
++
++	std::vector<SketchNote> out;
++
++	if (params.mode == SketchMode::Arp)
++	{
++		const int stepTicks = std::clamp(params.noteLengthTicks, std::max(3, ticksPerBar / 32), ticksPerBar / 2);
++		std::size_t arpIdx = 0;
++		for (int t = 0; t < totalTicks; t += stepTicks)
++		{
++			if (prob(rng) > density && (t % (ticksPerBar / 4) != 0))
++			{
++				continue;
++			}
++			std::vector<int> pool = extractActiveChordPitchesAt(guideChords, t);
++			if (pool.empty())
++			{
++				pool = buildChord(0, params.rootPitchClass, params.scale, params.octave, ChordType::Triad);
++			}
++			else
++			{
++				// Transpose guide chord tones toward requested octave
++				const int targetBase = params.octave * 12;
++				for (int& p : pool)
++				{
++					while (p < targetBase - 6 && p + 12 <= kMaxMidiKey) { p += 12; }
++					while (p > targetBase + 18 && p - 12 >= kMinMidiKey) { p -= 12; }
++				}
++				std::sort(pool.begin(), pool.end());
++			}
++			const int key = snapKeyToScale(pool[arpIdx % pool.size()], params.rootPitchClass, params.scale);
++			const int vel = clampVolume(baseVol + ((t % (ticksPerBar / 4) == 0) ? 10 : -8));
++			out.push_back(SketchNote{t, std::min(stepTicks, totalTicks - t), key, vel, 0});
++			++arpIdx;
++		}
++		return out;
++	}
++
++	if (params.mode == SketchMode::Bassline)
++	{
++		const int stepTicks = std::max(ticksPerBar / 8, 12);
++		const int bassOct = std::clamp(params.octave - 2, 1, 4);
++		for (int t = 0; t < totalTicks; t += stepTicks)
++		{
++			const bool downbeat = (t % ticksPerBar == 0);
++			const bool beat = (t % (ticksPerBar / 4) == 0);
++			const float triggerProb = downbeat ? 1.0f : (beat ? std::max(density, 0.55f) : density * (0.4f + 0.5f * syncopation));
++			if (prob(rng) > triggerProb)
++			{
++				continue;
++			}
++
++			int key = degreeToPitch(0, params.rootPitchClass, params.scale, bassOct);
++			const auto active = extractActiveChordPitchesAt(guideChords, t);
++			if (!active.empty())
++			{
++				key = active.front();
++				while (key > bassOct * 12 + 11 && key - 12 >= kMinMidiKey) { key -= 12; }
++				while (key < bassOct * 12 && key + 12 <= kMaxMidiKey) { key += 12; }
++			}
++			else if (!downbeat && prob(rng) < 0.35f)
++			{
++				key = degreeToPitch(4, params.rootPitchClass, params.scale, bassOct); // fifth
++			}
++			key = snapKeyToScale(key, params.rootPitchClass, params.scale);
++			const int len = std::min(std::max(stepTicks, params.noteLengthTicks), totalTicks - t);
++			const int vel = clampVolume(baseVol + (downbeat ? 14 : (beat ? 4 : -10)));
++			out.push_back(SketchNote{t, len, key, vel, 0});
++		}
++		return out;
++	}
++
++	// Melody / CounterMelody
++	const int grid = std::max(ticksPerBar / 16, 6);
++	const int baseLen = std::clamp(params.noteLengthTicks, grid, ticksPerBar);
++	const int targetOct = (params.mode == SketchMode::CounterMelody) ? std::min(7, params.octave + 1) : params.octave;
++	int currentKey = degreeToPitch(0, params.rootPitchClass, params.scale, targetOct);
++	int t = 0;
++
++	while (t < totalTicks)
++	{
++		const bool strongBeat = (t % (ticksPerBar / 4) == 0);
++		const bool offBeat = (t % (ticksPerBar / 8) != 0);
++		const float chance = strongBeat ? density : (offBeat ? density * syncopation : density * 0.75f);
++
++		if (prob(rng) <= chance)
++		{
++			int nextKey = clampMidiKey(currentKey + stepDir(rng));
++			nextKey = snapKeyToScale(nextKey, params.rootPitchClass, params.scale);
++
++			const auto active = extractActiveChordPitchesAt(guideChords, t);
++			if (!active.empty() && (strongBeat || prob(rng) < 0.45f))
++			{
++				// Pull melody toward nearest chord tone for musical coherence
++				int best = nextKey;
++				int bestDist = 128;
++				for (int cp : active)
++				{
++					const int pc = positiveMod(cp, 12);
++					for (int oct = targetOct - 1; oct <= targetOct + 1; ++oct)
++					{
++						const int cand = clampMidiKey(oct * 12 + pc);
++						const int d = std::abs(cand - nextKey);
++						if (d < bestDist)
++						{
++							bestDist = d;
++							best = cand;
++						}
++					}
++				}
++				nextKey = snapKeyToScale(best, params.rootPitchClass, params.scale);
++			}
++
++			const int maxLen = totalTicks - t;
++			int len = std::min(baseLen, maxLen);
++			if (prob(rng) < 0.25f)
++			{
++				len = std::min(baseLen * 2, maxLen);
++			}
++			const int vel = clampVolume(baseVol + (strongBeat ? 8 : -8));
++			out.push_back(SketchNote{t, std::max(grid, len), nextKey, vel, 0});
++			currentKey = nextKey;
++			t += std::max(grid, len);
++		}
++		else
++		{
++			t += grid;
++		}
++	}
++
++	return out;
++}
++
++void humanizeNotes(std::vector<SketchNote>& notes, const HumanizeParams& params)
++{
++	std::mt19937 rng(params.seed);
++	const int tj = std::max(0, params.timingJitterTicks);
++	const int vj = std::max(0, params.velocityJitter);
++	std::uniform_int_distribution<int> timeDist(-tj, tj);
++	std::uniform_int_distribution<int> velDist(-vj, vj);
++
++	for (auto& n : notes)
++	{
++		if (tj > 0)
++		{
++			n.pos = std::max(0, n.pos + timeDist(rng));
++		}
++		if (vj > 0)
++		{
++			n.volume = clampVolume(n.volume + velDist(rng));
++		}
++	}
++}
++
++std::vector<SketchNote> chopNotes(const std::vector<SketchNote>& notes, ChopDivision div, int ticksPerBar)
++{
++	const int step = divisionTicks(div, ticksPerBar);
++	std::vector<SketchNote> out;
++
++	for (const auto& n : notes)
++	{
++		if (n.length <= step)
++		{
++			out.push_back(n);
++			continue;
++		}
++		int t = n.pos;
++		const int end = n.pos + n.length;
++		while (t < end)
++		{
++			const int len = std::min(step, end - t);
++			SketchNote piece = n;
++			piece.pos = t;
++			piece.length = len;
++			out.push_back(piece);
++			t += step;
++		}
++	}
++
++	return out;
++}
++
++void invertNotes(std::vector<SketchNote>& notes, int anchorKey, int rootPitchClass, ScaleType scale)
++{
++	for (auto& n : notes)
++	{
++		const int mirrored = anchorKey - (n.key - anchorKey);
++		n.key = snapKeyToScale(mirrored, rootPitchClass, scale);
++	}
++}
++
++void retrogradeNotes(std::vector<SketchNote>& notes)
++{
++	if (notes.empty())
++	{
++		return;
++	}
++
++	int minStart = std::numeric_limits<int>::max();
++	int maxEnd = std::numeric_limits<int>::min();
++	for (const auto& n : notes)
++	{
++		minStart = std::min(minStart, n.pos);
++		maxEnd = std::max(maxEnd, n.pos + n.length);
++	}
++
++	for (auto& n : notes)
++	{
++		n.pos = minStart + (maxEnd - (n.pos + n.length));
++	}
++
++	std::sort(notes.begin(), notes.end(), [](const SketchNote& a, const SketchNote& b) {
++		if (a.pos != b.pos) { return a.pos < b.pos; }
++		return a.key > b.key;
++	});
++}
++
++void legatoNotes(std::vector<SketchNote>& notes, int clipEndTick)
++{
++	if (notes.empty())
++	{
++		return;
++	}
++
++	std::sort(notes.begin(), notes.end(), [](const SketchNote& a, const SketchNote& b) {
++		if (a.pos != b.pos) { return a.pos < b.pos; }
++		return a.key > b.key;
++	});
++
++	for (std::size_t i = 0; i < notes.size(); ++i)
++	{
++		int nextStart = -1;
++		for (std::size_t j = i + 1; j < notes.size(); ++j)
++		{
++			if (notes[j].pos > notes[i].pos)
++			{
++				nextStart = notes[j].pos;
++				break;
++			}
++		}
++
++		if (nextStart > notes[i].pos)
++		{
++			notes[i].length = nextStart - notes[i].pos;
++		}
++		else if (clipEndTick > notes[i].pos)
++		{
++			notes[i].length = clipEndTick - notes[i].pos;
++		}
++	}
++}
++
++void randomizeVelocity(std::vector<SketchNote>& notes, int minVol, int maxVol, uint32_t seed)
++{
++	const int lo = clampVolume(std::min(minVol, maxVol));
++	const int hi = clampVolume(std::max(minVol, maxVol));
++	std::mt19937 rng(seed);
++	std::uniform_int_distribution<int> dist(lo, hi);
++	for (auto& n : notes)
++	{
++		n.volume = dist(rng);
++	}
++}
++
++void octaveBounce(std::vector<SketchNote>& notes, float probability, int deltaOctaves, uint32_t seed)
++{
++	const float p = std::clamp(probability, 0.0f, 1.0f);
++	const int shift = deltaOctaves * 12;
++	if (shift == 0 || p <= 0.0f)
++	{
++		return;
++	}
++	std::mt19937 rng(seed);
++	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
++	for (auto& n : notes)
++	{
++		if (dist(rng) <= p)
++		{
++			n.key = clampMidiKey(n.key + shift);
++		}
++	}
++}
++
++} // namespace lmms::midisketch
+--- a/src/gui/editors/MidiSketchDialog.cpp
++++ b/src/gui/editors/MidiSketchDialog.cpp
+@@ -0,0 +1,407 @@
++/*
++ * MidiSketchDialog.cpp - non-destructive MIDISketch dialog for Piano Roll
++ *
++ * Copyright (c) 2026 LMMS MIDISketch Contributors
++ *
++ * This file is part of LMMS - https://lmms.io
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program (see COPYING); if not, write to the
++ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301 USA.
++ *
++ */
++
++#include "MidiSketchDialog.h"
++
++#include <QCheckBox>
++#include <QComboBox>
++#include <QDoubleSpinBox>
++#include <QFormLayout>
++#include <QGridLayout>
++#include <QGroupBox>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QPushButton>
++#include <QSpinBox>
++#include <QTabWidget>
++#include <QVBoxLayout>
++
++#include <algorithm>
++#include <chrono>
++#include <random>
++
++namespace lmms::gui
++{
++
++namespace
++{
++
++const char* const kNoteNames[12] = {
++	"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
++};
++
++} // namespace
++
++MidiSketchDialog::MidiSketchDialog(int initialRootPc,
++	midisketch::ScaleType initialScale,
++	bool hasSelection,
++	QWidget* parent)
++	: QDialog(parent)
++{
++	setWindowTitle(tr("MIDISketch - Piano Roll Assistant"));
++	setMinimumWidth(460);
++
++	auto* rootLayout = new QVBoxLayout(this);
++
++	// Shared key / scale / apply-mode bar
++	auto* topBox = new QGroupBox(tr("Project Key & Output Mode"), this);
++	auto* topLayout = new QGridLayout(topBox);
++
++	m_rootCombo = new QComboBox(topBox);
++	for (int i = 0; i < 12; ++i)
++	{
++		m_rootCombo->addItem(QLatin1String(kNoteNames[i]), i);
++	}
++	m_rootCombo->setCurrentIndex(std::clamp(initialRootPc, 0, 11));
++
++	m_scaleCombo = new QComboBox(topBox);
++	for (int s = 0; s <= static_cast<int>(midisketch::ScaleType::Chromatic); ++s)
++	{
++		const auto st = static_cast<midisketch::ScaleType>(s);
++		m_scaleCombo->addItem(QString::fromUtf8(midisketch::scaleName(st)), s);
++	}
++	m_scaleCombo->setCurrentIndex(static_cast<int>(initialScale));
++
++	m_applyModeCombo = new QComboBox(topBox);
++	m_applyModeCombo->addItem(tr("Append to clip"), static_cast<int>(midisketch::ApplyMode::Append));
++	m_applyModeCombo->addItem(tr("Replace entire clip"), static_cast<int>(midisketch::ApplyMode::ReplaceClip));
++	m_applyModeCombo->addItem(tr("Replace selected range"), static_cast<int>(midisketch::ApplyMode::ReplaceSelection));
++	m_applyModeCombo->setCurrentIndex(hasSelection ? 2 : 0);
++
++	topLayout->addWidget(new QLabel(tr("Root:"), topBox), 0, 0);
++	topLayout->addWidget(m_rootCombo, 0, 1);
++	topLayout->addWidget(new QLabel(tr("Scale:"), topBox), 0, 2);
++	topLayout->addWidget(m_scaleCombo, 0, 3);
++	topLayout->addWidget(new QLabel(tr("Apply:"), topBox), 1, 0);
++	topLayout->addWidget(m_applyModeCombo, 1, 1, 1, 3);
++	rootLayout->addWidget(topBox);
++
++	auto* tabs = new QTabWidget(this);
++
++	// === Tab 1: Chord Progressions ===
++	auto* chordsTab = new QWidget(tabs);
++	auto* chordsLayout = new QVBoxLayout(chordsTab);
++	auto* chordsForm = new QFormLayout();
++
++	m_presetCombo = new QComboBox(chordsTab);
++	for (int p = 0; p <= static_cast<int>(midisketch::ProgressionPreset::DorianGroove); ++p)
++	{
++		const auto pr = static_cast<midisketch::ProgressionPreset>(p);
++		m_presetCombo->addItem(QString::fromUtf8(midisketch::progressionPresetName(pr)), p);
++	}
++	m_presetCombo->setCurrentIndex(static_cast<int>(midisketch::ProgressionPreset::DarkTrap));
++
++	m_chordTypeCombo = new QComboBox(chordsTab);
++	for (int c = 0; c <= static_cast<int>(midisketch::ChordType::Add9); ++c)
++	{
++		const auto ct = static_cast<midisketch::ChordType>(c);
++		m_chordTypeCombo->addItem(QString::fromUtf8(midisketch::chordTypeName(ct)), c);
++	}
++
++	m_chordBarsSpin = new QSpinBox(chordsTab);
++	m_chordBarsSpin->setRange(1, 8);
++	m_chordBarsSpin->setValue(4);
++
++	m_chordOctaveSpin = new QSpinBox(chordsTab);
++	m_chordOctaveSpin->setRange(1, 7);
++	m_chordOctaveSpin->setValue(4);
++
++	m_strumSpin = new QSpinBox(chordsTab);
++	m_strumSpin->setRange(0, 16);
++	m_strumSpin->setSuffix(tr(" ticks"));
++	m_strumSpin->setValue(0);
++
++	m_chordVelSpin = new QSpinBox(chordsTab);
++	m_chordVelSpin->setRange(1, 200);
++	m_chordVelSpin->setValue(100);
++
++	m_voiceLeadingCheck = new QCheckBox(tr("Smart voice leading / inversions"), chordsTab);
++	m_voiceLeadingCheck->setChecked(true);
++
++	chordsForm->addRow(tr("Preset:"), m_presetCombo);
++	chordsForm->addRow(tr("Chord type:"), m_chordTypeCombo);
++	chordsForm->addRow(tr("Bars:"), m_chordBarsSpin);
++	chordsForm->addRow(tr("Octave:"), m_chordOctaveSpin);
++	chordsForm->addRow(tr("Strum:"), m_strumSpin);
++	chordsForm->addRow(tr("Velocity:"), m_chordVelSpin);
++	chordsForm->addRow(QString(), m_voiceLeadingCheck);
++	chordsLayout->addLayout(chordsForm);
++
++	auto* genChordsBtn = new QPushButton(tr("Generate Chord Progression"), chordsTab);
++	connect(genChordsBtn, &QPushButton::clicked, this, [this]() {
++		midisketch::ChordProgressionParams params;
++		params.rootPitchClass = currentRootPitchClass();
++		params.scale = currentScale();
++		params.preset = static_cast<midisketch::ProgressionPreset>(m_presetCombo->currentData().toInt());
++		params.chordType = static_cast<midisketch::ChordType>(m_chordTypeCombo->currentData().toInt());
++		params.bars = m_chordBarsSpin->value();
++		params.octave = m_chordOctaveSpin->value();
++		params.voiceLeading = m_voiceLeadingCheck->isChecked();
++		params.strumTicks = m_strumSpin->value();
++		params.velocity = m_chordVelSpin->value();
++		params.seed = static_cast<uint32_t>(m_seedSpin->value());
++		emit generateChordsRequested(params, currentApplyMode());
++	});
++	chordsLayout->addWidget(genChordsBtn);
++	chordsLayout->addStretch();
++	tabs->addTab(chordsTab, tr("Chords"));
++
++	// === Tab 2: Melody / Bass / Arp ===
++	auto* melodyTab = new QWidget(tabs);
++	auto* melodyLayout = new QVBoxLayout(melodyTab);
++	auto* melodyForm = new QFormLayout();
++
++	m_modeCombo = new QComboBox(melodyTab);
++	m_modeCombo->addItem(tr("Melody"), static_cast<int>(midisketch::SketchMode::Melody));
++	m_modeCombo->addItem(tr("Bassline"), static_cast<int>(midisketch::SketchMode::Bassline));
++	m_modeCombo->addItem(tr("Arp"), static_cast<int>(midisketch::SketchMode::Arp));
++	m_modeCombo->addItem(tr("Counter-melody"), static_cast<int>(midisketch::SketchMode::CounterMelody));
++
++	m_melodyBarsSpin = new QSpinBox(melodyTab);
++	m_melodyBarsSpin->setRange(1, 8);
++	m_melodyBarsSpin->setValue(4);
++
++	m_melodyOctaveSpin = new QSpinBox(melodyTab);
++	m_melodyOctaveSpin->setRange(1, 7);
++	m_melodyOctaveSpin->setValue(5);
++
++	m_densitySpin = new QDoubleSpinBox(melodyTab);
++	m_densitySpin->setRange(0.1, 1.0);
++	m_densitySpin->setSingleStep(0.05);
++	m_densitySpin->setValue(0.65);
++
++	m_syncopationSpin = new QDoubleSpinBox(melodyTab);
++	m_syncopationSpin->setRange(0.0, 1.0);
++	m_syncopationSpin->setSingleStep(0.05);
++	m_syncopationSpin->setValue(0.35);
++
++	m_leapSpin = new QSpinBox(melodyTab);
++	m_leapSpin->setRange(1, 24);
++	m_leapSpin->setSuffix(tr(" st"));
++	m_leapSpin->setValue(7);
++
++	m_noteLenCombo = new QComboBox(melodyTab);
++	m_noteLenCombo->addItem(tr("1/4 (48 ticks)"), 48);
++	m_noteLenCombo->addItem(tr("1/8 (24 ticks)"), 24);
++	m_noteLenCombo->addItem(tr("1/16 (12 ticks)"), 12);
++	m_noteLenCombo->addItem(tr("1/32 (6 ticks)"), 6);
++	m_noteLenCombo->addItem(tr("1/8T (16 ticks)"), 16);
++	m_noteLenCombo->setCurrentIndex(1);
++
++	m_melodyVelSpin = new QSpinBox(melodyTab);
++	m_melodyVelSpin->setRange(1, 200);
++	m_melodyVelSpin->setValue(105);
++
++	m_followChordsCheck = new QCheckBox(tr("Follow existing clip chords (guide tones)"), melodyTab);
++	m_followChordsCheck->setChecked(true);
++
++	auto* seedRow = new QHBoxLayout();
++	m_seedSpin = new QSpinBox(melodyTab);
++	m_seedSpin->setRange(0, 999999);
++	m_seedSpin->setValue(42);
++	auto* randSeedBtn = new QPushButton(tr("Randomize Seed"), melodyTab);
++	connect(randSeedBtn, &QPushButton::clicked, this, [this]() {
++		m_seedSpin->setValue(static_cast<int>(randomSeed() % 1000000u));
++	});
++	seedRow->addWidget(m_seedSpin);
++	seedRow->addWidget(randSeedBtn);
++
++	melodyForm->addRow(tr("Mode:"), m_modeCombo);
++	melodyForm->addRow(tr("Bars:"), m_melodyBarsSpin);
++	melodyForm->addRow(tr("Octave:"), m_melodyOctaveSpin);
++	melodyForm->addRow(tr("Density:"), m_densitySpin);
++	melodyForm->addRow(tr("Syncopation:"), m_syncopationSpin);
++	melodyForm->addRow(tr("Leap range:"), m_leapSpin);
++	melodyForm->addRow(tr("Note length:"), m_noteLenCombo);
++	melodyForm->addRow(tr("Velocity:"), m_melodyVelSpin);
++	melodyForm->addRow(tr("Seed:"), seedRow);
++	melodyForm->addRow(QString(), m_followChordsCheck);
++	melodyLayout->addLayout(melodyForm);
++
++	auto* genMelodyBtn = new QPushButton(tr("Generate Sketch"), melodyTab);
++	connect(genMelodyBtn, &QPushButton::clicked, this, [this]() {
++		midisketch::MelodySketchParams params;
++		params.rootPitchClass = currentRootPitchClass();
++		params.scale = currentScale();
++		params.mode = static_cast<midisketch::SketchMode>(m_modeCombo->currentData().toInt());
++		params.bars = m_melodyBarsSpin->value();
++		params.octave = m_melodyOctaveSpin->value();
++		params.density = static_cast<float>(m_densitySpin->value());
++		params.syncopation = static_cast<float>(m_syncopationSpin->value());
++		params.leapRange = m_leapSpin->value();
++		params.noteLengthTicks = m_noteLenCombo->currentData().toInt();
++		params.velocity = m_melodyVelSpin->value();
++		params.seed = static_cast<uint32_t>(m_seedSpin->value());
++		emit generateMelodyRequested(params, m_followChordsCheck->isChecked(), currentApplyMode());
++	});
++	melodyLayout->addWidget(genMelodyBtn);
++	melodyLayout->addStretch();
++	tabs->addTab(melodyTab, tr("Melody / Bass / Arp"));
++
++	// === Tab 3: Polish & Transform ===
++	auto* polishTab = new QWidget(tabs);
++	auto* polishLayout = new QVBoxLayout(polishTab);
++
++	// Humanize
++	auto* humanizeRow = new QHBoxLayout();
++	m_humanizeTimeSpin = new QSpinBox(polishTab);
++	m_humanizeTimeSpin->setRange(0, 16);
++	m_humanizeTimeSpin->setPrefix(tr("+/-"));
++	m_humanizeTimeSpin->setSuffix(tr(" t"));
++	m_humanizeTimeSpin->setValue(4);
++
++	m_humanizeVelSpin = new QSpinBox(polishTab);
++	m_humanizeVelSpin->setRange(0, 50);
++	m_humanizeVelSpin->setPrefix(tr("+/-"));
++	m_humanizeVelSpin->setValue(16);
++
++	auto* humanizeBtn = new QPushButton(tr("Humanize"), polishTab);
++	connect(humanizeBtn, &QPushButton::clicked, this, [this]() {
++		midisketch::HumanizeParams params;
++		params.timingJitterTicks = m_humanizeTimeSpin->value();
++		params.velocityJitter = m_humanizeVelSpin->value();
++		params.seed = static_cast<uint32_t>(m_seedSpin->value());
++		emit humanizeRequested(params);
++	});
++	humanizeRow->addWidget(new QLabel(tr("Time:"), polishTab));
++	humanizeRow->addWidget(m_humanizeTimeSpin);
++	humanizeRow->addWidget(new QLabel(tr("Vel:"), polishTab));
++	humanizeRow->addWidget(m_humanizeVelSpin);
++	humanizeRow->addWidget(humanizeBtn);
++	polishLayout->addLayout(humanizeRow);
++
++	// Chop / Roll
++	auto* chopRow = new QHBoxLayout();
++	m_chopDivCombo = new QComboBox(polishTab);
++	m_chopDivCombo->addItem(tr("1/8"), static_cast<int>(midisketch::ChopDivision::Eighth));
++	m_chopDivCombo->addItem(tr("1/16"), static_cast<int>(midisketch::ChopDivision::Sixteenth));
++	m_chopDivCombo->addItem(tr("1/32 (Trap roll)"), static_cast<int>(midisketch::ChopDivision::ThirtySecond));
++	m_chopDivCombo->addItem(tr("1/8T"), static_cast<int>(midisketch::ChopDivision::EighthTriplet));
++	m_chopDivCombo->addItem(tr("1/16T"), static_cast<int>(midisketch::ChopDivision::SixteenthTriplet));
++	m_chopDivCombo->setCurrentIndex(1);
++
++	auto* chopBtn = new QPushButton(tr("Chop / Roll"), polishTab);
++	connect(chopBtn, &QPushButton::clicked, this, [this]() {
++		emit chopRequested(static_cast<midisketch::ChopDivision>(m_chopDivCombo->currentData().toInt()));
++	});
++	chopRow->addWidget(new QLabel(tr("Grid:"), polishTab));
++	chopRow->addWidget(m_chopDivCombo);
++	chopRow->addWidget(chopBtn);
++	polishLayout->addLayout(chopRow);
++
++	// Randomize Velocity
++	auto* randVelRow = new QHBoxLayout();
++	m_randMinVelSpin = new QSpinBox(polishTab);
++	m_randMinVelSpin->setRange(1, 200);
++	m_randMinVelSpin->setValue(65);
++	m_randMaxVelSpin = new QSpinBox(polishTab);
++	m_randMaxVelSpin->setRange(1, 200);
++	m_randMaxVelSpin->setValue(135);
++	auto* randVelBtn = new QPushButton(tr("Randomize Velocity"), polishTab);
++	connect(randVelBtn, &QPushButton::clicked, this, [this]() {
++		emit randomizeVelocityRequested(
++			m_randMinVelSpin->value(),
++			m_randMaxVelSpin->value(),
++			static_cast<uint32_t>(m_seedSpin->value()));
++	});
++	randVelRow->addWidget(new QLabel(tr("Min:"), polishTab));
++	randVelRow->addWidget(m_randMinVelSpin);
++	randVelRow->addWidget(new QLabel(tr("Max:"), polishTab));
++	randVelRow->addWidget(m_randMaxVelSpin);
++	randVelRow->addWidget(randVelBtn);
++	polishLayout->addLayout(randVelRow);
++
++	// Octave Bounce
++	auto* bounceRow = new QHBoxLayout();
++	m_bounceProbSpin = new QDoubleSpinBox(polishTab);
++	m_bounceProbSpin->setRange(0.05, 1.0);
++	m_bounceProbSpin->setSingleStep(0.05);
++	m_bounceProbSpin->setValue(0.30);
++	m_bounceOctSpin = new QSpinBox(polishTab);
++	m_bounceOctSpin->setRange(-2, 2);
++	m_bounceOctSpin->setValue(1);
++	auto* bounceBtn = new QPushButton(tr("Octave Bounce"), polishTab);
++	connect(bounceBtn, &QPushButton::clicked, this, [this]() {
++		emit octaveBounceRequested(
++			static_cast<float>(m_bounceProbSpin->value()),
++			m_bounceOctSpin->value(),
++			static_cast<uint32_t>(m_seedSpin->value()));
++	});
++	bounceRow->addWidget(new QLabel(tr("Prob:"), polishTab));
++	bounceRow->addWidget(m_bounceProbSpin);
++	bounceRow->addWidget(new QLabel(tr("Oct:"), polishTab));
++	bounceRow->addWidget(m_bounceOctSpin);
++	bounceRow->addWidget(bounceBtn);
++	polishLayout->addLayout(bounceRow);
++
++	// Instant pitch/time transforms
++	auto* quickGrid = new QGridLayout();
++	auto* invertBtn = new QPushButton(tr("Invert in Scale"), polishTab);
++	auto* retroBtn = new QPushButton(tr("Retrograde / Reverse"), polishTab);
++	auto* legatoBtn = new QPushButton(tr("Legato (Snap Gaps)"), polishTab);
++
++	connect(invertBtn, &QPushButton::clicked, this, [this]() {
++		emit invertRequested(currentRootPitchClass(), currentScale());
++	});
++	connect(retroBtn, &QPushButton::clicked, this, &MidiSketchDialog::retrogradeRequested);
++	connect(legatoBtn, &QPushButton::clicked, this, &MidiSketchDialog::legatoRequested);
++
++	quickGrid->addWidget(invertBtn, 0, 0);
++	quickGrid->addWidget(retroBtn, 0, 1);
++	quickGrid->addWidget(legatoBtn, 1, 0, 1, 2);
++	polishLayout->addLayout(quickGrid);
++	polishLayout->addStretch();
++	tabs->addTab(polishTab, tr("Polish & Transform"));
++
++	rootLayout->addWidget(tabs);
++
++	auto* closeBtn = new QPushButton(tr("Close"), this);
++	connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
++	rootLayout->addWidget(closeBtn, 0, Qt::AlignRight);
++}
++
++midisketch::ApplyMode MidiSketchDialog::currentApplyMode() const
++{
++	return static_cast<midisketch::ApplyMode>(m_applyModeCombo->currentData().toInt());
++}
++
++midisketch::ScaleType MidiSketchDialog::currentScale() const
++{
++	return static_cast<midisketch::ScaleType>(m_scaleCombo->currentData().toInt());
++}
++
++int MidiSketchDialog::currentRootPitchClass() const
++{
++	return m_rootCombo->currentData().toInt();
++}
++
++uint32_t MidiSketchDialog::randomSeed()
++{
++	std::random_device rd;
++	const auto now = static_cast<uint32_t>(
++		std::chrono::high_resolution_clock::now().time_since_epoch().count());
++	return rd() ^ now;
++}
++
++} // namespace lmms::gui
+--- a/plugins/SpectralQ4/CMakeLists.txt
++++ b/plugins/SpectralQ4/CMakeLists.txt
+@@ -0,0 +1,12 @@
++INCLUDE(BuildPlugin)
++BUILD_PLUGIN(spectralq4
++	SpectralQ4Dsp.cpp
++	SpectralQ4Dsp.h
++	SpectralQ4Effect.cpp
++	SpectralQ4Effect.h
++	SpectralQ4Controls.cpp
++	SpectralQ4Controls.h
++	SpectralQ4Dialog.cpp
++	SpectralQ4Dialog.h
++	MOCFILES SpectralQ4Controls.h SpectralQ4Dialog.h
++)
+--- a/plugins/SpectralQ4/SpectralQ4Dsp.h
++++ b/plugins/SpectralQ4/SpectralQ4Dsp.h
+@@ -0,0 +1,293 @@
++/*
++ * SpectralQ4Dsp.h - clean-room C++17 64-bit dynamic/spectral parametric EQ DSP
++ *                   inspired by modern surgical mastering EQs (SpectralQ4).
++ *
++ * Original clean-room implementation for LMMS 1.3.0-alpha.2.
++ * Zero Qt / LMMS dependency; MSVC and MinGW-w64 (Windows 10+) safe.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ */
++
++#ifndef LMMS_SPECTRALQ4_DSP_H
++#define LMMS_SPECTRALQ4_DSP_H
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef _USE_MATH_DEFINES
++#define _USE_MATH_DEFINES
++#endif
++
++#include <array>
++#include <complex>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace lmms::spectralq4
++{
++
++constexpr std::size_t kMaxBands = 24;
++constexpr std::size_t kMaxBiquadStages = 8;      // 8 * 12 dB/oct = 96 dB/oct
++constexpr std::size_t kFftSize = 1024;           // Radix-2 FFT size for analyzer
++constexpr std::size_t kSpectrumBins = kFftSize / 2;
++constexpr std::size_t kLinearFirTaps = 129;      // Odd symmetric FIR for linear-phase mode
++
++enum class FilterShape : int
++{
++	Bell = 0,
++	LowShelf,
++	HighShelf,
++	LowCut,
++	HighCut,
++	Notch,
++	BandPass,
++	TiltShelf,
++	FlatTilt,
++	AllPass
++};
++
++enum class Slope : int
++{
++	dB6 = 0,
++	dB12,
++	dB18,
++	dB24,
++	dB30,
++	dB36,
++	dB48,
++	dB72,
++	dB96
++};
++
++enum class StereoPlacement : int
++{
++	Stereo = 0,
++	Left,
++	Right,
++	Mid,
++	Side
++};
++
++enum class ProcessingMode : int
++{
++	ZeroLatency = 0,
++	NaturalPhase,
++	LinearPhase
++};
++
++enum class CharacterMode : int
++{
++	Clean = 0,
++	Subtle,
++	Warm
++};
++
++enum class QuickPreset : int
++{
++	Flat = 0,
++	CleanSubCut,
++	RiddimMetallicTame,
++	PunchyKickSubPocket,
++	VocalAirPresence,
++	MasteringTilt
++};
++
++struct BandParams
++{
++	bool enabled = false;
++	bool solo = false;
++	bool muted = false;
++	FilterShape shape = FilterShape::Bell;
++	Slope slope = Slope::dB12;
++	StereoPlacement placement = StereoPlacement::Stereo;
++	double freqHz = 1000.0;
++	double gainDb = 0.0;
++	double q = 1.0;
++
++	// Dynamic EQ
++	bool dynamicEnabled = false;
++	double dynamicRangeDb = 0.0;   // -30 .. +30 dB
++	double dynamicThresholdDb = -18.0;
++	bool dynamicAutoThreshold = true;
++	double attackMs = 10.0;
++	double releaseMs = 120.0;
++
++	// Spectral Dynamics (fast narrow-peak damping inspired by modern EQs)
++	bool spectralEnabled = false;
++	double spectralAmount = 0.5;   // 0 .. 1
++};
++
++struct GlobalParams
++{
++	ProcessingMode mode = ProcessingMode::ZeroLatency;
++	CharacterMode character = CharacterMode::Clean;
++	bool autoGain = false;
++	double outputGainDb = 0.0;
++	double globalTiltDb = 0.0;     // -6 .. +6 dB gentle adaptive tilt
++	double harmonicExciter = 0.0;  // 0 .. 1 modern upper-harmonic sheen
++	bool bypassed = false;
++};
++
++struct BiquadCoeffs
++{
++	double b0 = 1.0;
++	double b1 = 0.0;
++	double b2 = 0.0;
++	double a1 = 0.0;
++	double a2 = 0.0;
++};
++
++struct BiquadState
++{
++	double s1 = 0.0;
++	double s2 = 0.0;
++
++	void reset()
++	{
++		s1 = 0.0;
++		s2 = 0.0;
++	}
++
++	double process(double x, const BiquadCoeffs& c)
++	{
++		const double y = c.b0 * x + s1;
++		s1 = c.b1 * x - c.a1 * y + s2;
++		s2 = c.b2 * x - c.a2 * y;
++		return y;
++	}
++};
++
++struct BandRuntime
++{
++	std::array<BiquadCoeffs, kMaxBiquadStages> coeffs{};
++	std::array<BiquadState, kMaxBiquadStages> stateL{};
++	std::array<BiquadState, kMaxBiquadStages> stateR{};
++	std::size_t stageCount = 0;
++
++	// Sidechain detector filter (for dynamic/spectral modes)
++	BiquadCoeffs detCoeffs{};
++	BiquadState detStateL{};
++	BiquadState detStateR{};
++	double envelope = 0.0;
++	double dynamicGainDb = 0.0;
++	double peakEnergy = 0.0;
++	double lastEffectiveGainDb = 0.0;
++
++	void reset()
++	{
++		for (auto& s : stateL) { s.reset(); }
++		for (auto& s : stateR) { s.reset(); }
++		detStateL.reset();
++		detStateR.reset();
++		envelope = 0.0;
++		dynamicGainDb = 0.0;
++		peakEnergy = 0.0;
++		lastEffectiveGainDb = 0.0;
++	}
++};
++
++class SpectralQ4Dsp
++{
++public:
++	SpectralQ4Dsp();
++
++	void prepare(double sampleRate);
++	void reset();
++
++	void setGlobalParams(const GlobalParams& params);
++	const GlobalParams& globalParams() const { return m_global; }
++
++	void setBandParams(std::size_t index, const BandParams& params);
++	const BandParams& bandParams(std::size_t index) const { return m_bands[index]; }
++
++	void applyQuickPreset(QuickPreset preset);
++	void fitBandsFromSketchCurve(const std::vector<double>& freqsHz,
++		const std::vector<double>& targetGainsDb,
++		std::size_t maxBandsToUse = 8);
++
++	// Real-time safe block processing (zero heap allocations inside)
++	void processBlock(float* left, float* right, std::size_t frames);
++
++	// Exact frequency-response evaluation for curve rendering and tests
++	double computeBandMagnitudeDb(std::size_t index, double freqHz, bool includeDynamic = true) const;
++	double computeCompositeMagnitudeDb(double freqHz, bool includeDynamic = true) const;
++	double lastBandDynamicGainDb(std::size_t index) const;
++	double autoGainCompensationDb() const { return m_autoGainCompDb; }
++
++	// Spectrum analyzer snapshots (dBFS, smoothed)
++	const std::array<float, kSpectrumBins>& preSpectrumDb() const { return m_preSpectrumDb; }
++	const std::array<float, kSpectrumBins>& postSpectrumDb() const { return m_postSpectrumDb; }
++	double binToFreqHz(std::size_t bin) const;
++
++	// Helper names
++	static const char* shapeName(FilterShape shape);
++	static const char* slopeName(Slope slope);
++	static const char* placementName(StereoPlacement placement);
++	static const char* modeName(ProcessingMode mode);
++	static const char* characterName(CharacterMode character);
++	static const char* presetName(QuickPreset preset);
++	static int slopeDbPerOct(Slope slope);
++
++	// Masking/collision helper: returns 0..1 overlap index between two spectrums
++	static double computeMaskingIndex(const std::array<float, kSpectrumBins>& aDb,
++		const std::array<float, kSpectrumBins>& bDb,
++		std::size_t startBin = 4,
++		std::size_t endBin = kSpectrumBins);
++
++private:
++	void rebuildBandCoeffs(std::size_t index, double gainOverrideDb, bool useOverride);
++	void rebuildAllCoeffs();
++	void rebuildLinearPhaseKernel();
++	void pushAnalyzerSamples(double preL, double preR, double postL, double postR);
++	void updateSpectrums();
++
++	double applyCharacter(double x) const;
++	double applyExciter(double x, double& hpState);
++
++	static std::size_t stageCountForSlope(Slope slope, FilterShape shape);
++	static BiquadCoeffs makeBiquad(FilterShape shape, double freqHz, double q, double gainDb,
++		double sampleRate, bool naturalPhase, bool firstOrderOnly = false);
++	static double evalBiquadMagSq(const BiquadCoeffs& c, double omega);
++	static void radix2Fft(std::array<std::complex<double>, kFftSize>& buf);
++
++	double m_sampleRate = 44100.0;
++	GlobalParams m_global{};
++	std::array<BandParams, kMaxBands> m_bands{};
++	std::array<BandRuntime, kMaxBands> m_runtime{};
++
++	// Auto-gain & tilt/exciter state
++	double m_inRmsSq = 0.0;
++	double m_outRmsSq = 0.0;
++	double m_autoGainLinear = 1.0;
++	double m_autoGainCompDb = 0.0;
++	double m_exciterStateL = 0.0;
++	double m_exciterStateR = 0.0;
++	BiquadCoeffs m_tiltCoeffs{};
++	BiquadState m_tiltStateL{};
++	BiquadState m_tiltStateR{};
++
++	// Linear-phase FIR kernel (symmetric, pre-allocated)
++	std::array<double, kLinearFirTaps> m_firKernel{};
++	std::array<double, kLinearFirTaps> m_firBufL{};
++	std::array<double, kLinearFirTaps> m_firBufR{};
++	std::size_t m_firPos = 0;
++	bool m_firDirty = true;
++
++	// Analyzer ring buffer (pre-allocated)
++	std::array<double, kFftSize> m_preRing{};
++	std::array<double, kFftSize> m_postRing{};
++	std::array<double, kFftSize> m_hannWindow{};
++	std::array<std::complex<double>, kFftSize> m_fftWork{};
++	std::array<float, kSpectrumBins> m_preSpectrumDb{};
++	std::array<float, kSpectrumBins> m_postSpectrumDb{};
++	std::size_t m_ringPos = 0;
++	std::size_t m_samplesSinceFft = 0;
++};
++
++} // namespace lmms::spectralq4
++
++#endif // LMMS_SPECTRALQ4_DSP_H
+--- a/plugins/SpectralQ4/SpectralQ4Dsp.cpp
++++ b/plugins/SpectralQ4/SpectralQ4Dsp.cpp
+@@ -0,0 +1,993 @@
++/*
++ * SpectralQ4Dsp.cpp - clean-room C++17 64-bit dynamic/spectral EQ DSP
++ *
++ * Original clean-room implementation for LMMS 1.3.0-alpha.2.
++ * Zero Qt / LMMS dependency; MSVC and MinGW-w64 (Windows 10+) safe.
++ */
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef _USE_MATH_DEFINES
++#define _USE_MATH_DEFINES
++#endif
++
++#include "SpectralQ4Dsp.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace lmms::spectralq4
++{
++
++namespace
++{
++
++constexpr double kPi = 3.14159265358979323846;
++constexpr double kTwoPi = 2.0 * kPi;
++constexpr double kMinFreqHz = 10.0;
++constexpr double kMinGainDb = -36.0;
++constexpr double kMaxGainDb = 36.0;
++constexpr double kMinQ = 0.05;
++constexpr double kMaxQ = 40.0;
++constexpr double kEpsilon = 1.0e-12;
++
++double dbToLin(double db)
++{
++	return std::pow(10.0, db / 20.0);
++}
++
++double linToDb(double lin)
++{
++	return 20.0 * std::log10(std::max(lin, kEpsilon));
++}
++
++double sanitizeSample(double x)
++{
++	if (!std::isfinite(x))
++	{
++		return 0.0;
++	}
++	return std::clamp(x, -16.0, 16.0);
++}
++
++} // namespace
++
++SpectralQ4Dsp::SpectralQ4Dsp()
++{
++	for (std::size_t i = 0; i < kFftSize; ++i)
++	{
++		m_hannWindow[i] = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(kFftSize - 1)));
++	}
++	m_preSpectrumDb.fill(-96.0f);
++	m_postSpectrumDb.fill(-96.0f);
++	m_firKernel.fill(0.0);
++	m_firKernel[kLinearFirTaps / 2] = 1.0;
++
++	// Sensible default starting bands (inactive until user enables/edits)
++	const std::array<double, 4> initFreqs{60.0, 250.0, 2000.0, 10000.0};
++	for (std::size_t i = 0; i < initFreqs.size(); ++i)
++	{
++		m_bands[i].freqHz = initFreqs[i];
++	}
++
++	prepare(44100.0);
++}
++
++void SpectralQ4Dsp::prepare(double sampleRate)
++{
++	m_sampleRate = std::clamp(sampleRate, 8000.0, 384000.0);
++	reset();
++	rebuildAllCoeffs();
++}
++
++void SpectralQ4Dsp::reset()
++{
++	for (auto& r : m_runtime)
++	{
++		r.reset();
++	}
++	m_inRmsSq = 0.0;
++	m_outRmsSq = 0.0;
++	m_autoGainLinear = 1.0;
++	m_autoGainCompDb = 0.0;
++	m_exciterStateL = 0.0;
++	m_exciterStateR = 0.0;
++	m_tiltStateL.reset();
++	m_tiltStateR.reset();
++	m_firBufL.fill(0.0);
++	m_firBufR.fill(0.0);
++	m_firPos = 0;
++	m_preRing.fill(0.0);
++	m_postRing.fill(0.0);
++	m_ringPos = 0;
++	m_samplesSinceFft = 0;
++}
++
++void SpectralQ4Dsp::setGlobalParams(const GlobalParams& params)
++{
++	const bool modeChanged = (params.mode != m_global.mode);
++	const bool tiltChanged = (std::abs(params.globalTiltDb - m_global.globalTiltDb) > 1.0e-6);
++	m_global = params;
++	m_global.globalTiltDb = std::clamp(m_global.globalTiltDb, -6.0, 6.0);
++	m_global.harmonicExciter = std::clamp(m_global.harmonicExciter, 0.0, 1.0);
++	m_global.outputGainDb = std::clamp(m_global.outputGainDb, -36.0, 36.0);
++
++	if (modeChanged || tiltChanged)
++	{
++		rebuildAllCoeffs();
++	}
++}
++
++void SpectralQ4Dsp::setBandParams(std::size_t index, const BandParams& params)
++{
++	if (index >= kMaxBands)
++	{
++		return;
++	}
++	BandParams clamped = params;
++	clamped.freqHz = std::clamp(clamped.freqHz, kMinFreqHz, m_sampleRate * 0.49);
++	clamped.gainDb = std::clamp(clamped.gainDb, kMinGainDb, kMaxGainDb);
++	clamped.q = std::clamp(clamped.q, kMinQ, kMaxQ);
++	clamped.dynamicRangeDb = std::clamp(clamped.dynamicRangeDb, -30.0, 30.0);
++	clamped.dynamicThresholdDb = std::clamp(clamped.dynamicThresholdDb, -60.0, 0.0);
++	clamped.attackMs = std::clamp(clamped.attackMs, 0.2, 250.0);
++	clamped.releaseMs = std::clamp(clamped.releaseMs, 5.0, 1000.0);
++	clamped.spectralAmount = std::clamp(clamped.spectralAmount, 0.0, 1.0);
++
++	m_bands[index] = clamped;
++	rebuildBandCoeffs(index, clamped.gainDb, false);
++	m_firDirty = true;
++}
++
++void SpectralQ4Dsp::applyQuickPreset(QuickPreset preset)
++{
++	for (auto& b : m_bands)
++	{
++		b = BandParams{};
++	}
++	m_global.globalTiltDb = 0.0;
++	m_global.harmonicExciter = 0.0;
++	m_global.character = CharacterMode::Clean;
++
++	auto enableBand = [this](std::size_t idx, FilterShape shape, Slope slope, double freq, double gain, double q,
++		bool dyn = false, double dynRange = 0.0, bool spectral = false) {
++		BandParams b;
++		b.enabled = true;
++		b.shape = shape;
++		b.slope = slope;
++		b.freqHz = freq;
++		b.gainDb = gain;
++		b.q = q;
++		b.dynamicEnabled = dyn;
++		b.dynamicRangeDb = dynRange;
++		b.spectralEnabled = spectral;
++		setBandParams(idx, b);
++	};
++
++	switch (preset)
++	{
++	case QuickPreset::Flat:
++		break;
++	case QuickPreset::CleanSubCut:
++		enableBand(0, FilterShape::LowCut, Slope::dB48, 28.0, 0.0, 0.707);
++		enableBand(1, FilterShape::Bell, Slope::dB12, 180.0, -2.5, 1.8);
++		enableBand(2, FilterShape::HighShelf, Slope::dB12, 8500.0, 1.2, 0.707);
++		break;
++	case QuickPreset::RiddimMetallicTame:
++		enableBand(0, FilterShape::LowCut, Slope::dB24, 95.0, 0.0, 0.707);
++		enableBand(1, FilterShape::Bell, Slope::dB12, 320.0, -2.0, 2.2);
++		enableBand(2, FilterShape::Bell, Slope::dB12, 2400.0, -2.5, 3.8, true, -6.0, true);
++		enableBand(3, FilterShape::Bell, Slope::dB12, 4800.0, -1.5, 4.5, true, -5.0, true);
++		enableBand(4, FilterShape::HighShelf, Slope::dB12, 11000.0, 2.0, 0.707);
++		m_global.character = CharacterMode::Subtle;
++		break;
++	case QuickPreset::PunchyKickSubPocket:
++		enableBand(0, FilterShape::LowCut, Slope::dB36, 26.0, 0.0, 0.707);
++		enableBand(1, FilterShape::Bell, Slope::dB12, 58.0, 2.2, 1.4, true, -3.5, false);
++		enableBand(2, FilterShape::Bell, Slope::dB12, 310.0, -4.0, 2.0);
++		enableBand(3, FilterShape::Bell, Slope::dB12, 3400.0, 2.5, 1.6);
++		m_global.character = CharacterMode::Warm;
++		break;
++	case QuickPreset::VocalAirPresence:
++		enableBand(0, FilterShape::LowCut, Slope::dB24, 85.0, 0.0, 0.707);
++		enableBand(1, FilterShape::Bell, Slope::dB12, 280.0, -2.2, 1.8);
++		enableBand(2, FilterShape::Bell, Slope::dB12, 3200.0, 2.4, 1.3);
++		enableBand(3, FilterShape::Bell, Slope::dB12, 6800.0, -1.0, 4.0, true, -4.5, true);
++		enableBand(4, FilterShape::HighShelf, Slope::dB12, 12000.0, 2.8, 0.707);
++		m_global.harmonicExciter = 0.18;
++		break;
++	case QuickPreset::MasteringTilt:
++		enableBand(0, FilterShape::LowCut, Slope::dB24, 24.0, 0.0, 0.707);
++		enableBand(1, FilterShape::TiltShelf, Slope::dB12, 1000.0, 1.0, 0.65);
++		enableBand(2, FilterShape::HighShelf, Slope::dB12, 14000.0, 1.0, 0.707);
++		m_global.globalTiltDb = 0.8;
++		m_global.character = CharacterMode::Subtle;
++		break;
++	}
++
++	rebuildAllCoeffs();
++}
++
++void SpectralQ4Dsp::fitBandsFromSketchCurve(const std::vector<double>& freqsHz,
++	const std::vector<double>& targetGainsDb,
++	std::size_t maxBandsToUse)
++{
++	const std::size_t n = std::min(freqsHz.size(), targetGainsDb.size());
++	if (n == 0 || maxBandsToUse == 0)
++	{
++		return;
++	}
++	const std::size_t count = std::min({maxBandsToUse, kMaxBands, n});
++	for (std::size_t i = 0; i < kMaxBands; ++i)
++	{
++		m_bands[i].enabled = false;
++	}
++
++	for (std::size_t b = 0; b < count; ++b)
++	{
++		const std::size_t idx = (count == 1) ? 0 : (b * (n - 1)) / (count - 1);
++		BandParams bp;
++		bp.enabled = true;
++		bp.shape = (b == 0 && targetGainsDb[idx] < -10.0) ? FilterShape::LowCut
++			: (b == count - 1 && targetGainsDb[idx] < -10.0) ? FilterShape::HighCut
++			: FilterShape::Bell;
++		bp.slope = (bp.shape == FilterShape::LowCut || bp.shape == FilterShape::HighCut) ? Slope::dB24 : Slope::dB12;
++		bp.freqHz = std::clamp(freqsHz[idx], 20.0, m_sampleRate * 0.45);
++		bp.gainDb = std::clamp(targetGainsDb[idx], kMinGainDb, kMaxGainDb);
++		bp.q = (bp.shape == FilterShape::Bell) ? 1.4 : 0.707;
++		setBandParams(b, bp);
++	}
++	rebuildAllCoeffs();
++}
++
++void SpectralQ4Dsp::processBlock(float* left, float* right, std::size_t frames)
++{
++	if (!left || !right || frames == 0)
++	{
++		return;
++	}
++
++	if (m_global.bypassed)
++	{
++		for (std::size_t i = 0; i < frames; ++i)
++		{
++			pushAnalyzerSamples(left[i], right[i], left[i], right[i]);
++		}
++		return;
++	}
++
++	bool anySolo = false;
++	for (std::size_t b = 0; b < kMaxBands; ++b)
++	{
++		if (m_bands[b].enabled && m_bands[b].solo)
++		{
++			anySolo = true;
++			break;
++		}
++	}
++
++	if (m_global.mode == ProcessingMode::LinearPhase && m_firDirty)
++	{
++		rebuildLinearPhaseKernel();
++	}
++
++	const double outGainLin = dbToLin(m_global.outputGainDb);
++	const double rmsAlpha = 1.0 - std::exp(-1.0 / (0.150 * m_sampleRate));
++	const double agSmooth = 1.0 - std::exp(-1.0 / (0.200 * m_sampleRate));
++
++	for (std::size_t i = 0; i < frames; ++i)
++	{
++		const double preL = sanitizeSample(left[i]);
++		const double preR = sanitizeSample(right[i]);
++		m_inRmsSq += rmsAlpha * (0.5 * (preL * preL + preR * preR) - m_inRmsSq);
++
++		double l = preL;
++		double r = preR;
++
++		if (m_global.mode == ProcessingMode::LinearPhase)
++		{
++			m_firBufL[m_firPos] = l;
++			m_firBufR[m_firPos] = r;
++			double accL = 0.0;
++			double accR = 0.0;
++			std::size_t rp = m_firPos;
++			for (std::size_t k = 0; k < kLinearFirTaps; ++k)
++			{
++				accL += m_firKernel[k] * m_firBufL[rp];
++				accR += m_firKernel[k] * m_firBufR[rp];
++				rp = (rp == 0) ? (kLinearFirTaps - 1) : (rp - 1);
++			}
++			m_firPos = (m_firPos + 1) % kLinearFirTaps;
++			l = accL;
++			r = accR;
++		}
++		else
++		{
++			for (std::size_t b = 0; b < kMaxBands; ++b)
++			{
++				const auto& bp = m_bands[b];
++				if (!bp.enabled || bp.muted || (anySolo && !bp.solo))
++				{
++					continue;
++				}
++				auto& rt = m_runtime[b];
++
++				// Dynamic / Spectral EQ envelope follower
++				if (bp.dynamicEnabled || bp.spectralEnabled)
++				{
++					const double detL = rt.detStateL.process(l, rt.detCoeffs);
++					const double detR = rt.detStateR.process(r, rt.detCoeffs);
++					const double detMag = std::max(std::abs(detL), std::abs(detR));
++					const double atk = std::exp(-1.0 / (std::max(0.2, bp.attackMs) * 0.001 * m_sampleRate));
++					const double rel = std::exp(-1.0 / (std::max(5.0, bp.releaseMs) * 0.001 * m_sampleRate));
++					const double coef = (detMag > rt.envelope) ? atk : rel;
++					rt.envelope = coef * rt.envelope + (1.0 - coef) * detMag;
++
++					const double envDb = linToDb(rt.envelope);
++					const double threshDb = bp.dynamicAutoThreshold ? -20.0 : bp.dynamicThresholdDb;
++					const double overDb = std::max(0.0, envDb - threshDb);
++					double ratio = std::clamp(overDb / 18.0, 0.0, 1.0);
++					double modDb = bp.dynamicRangeDb * ratio;
++
++					if (bp.spectralEnabled)
++					{
++						// Fast resonant-peak suppression bonus
++						const double crest = std::clamp(detMag / (rt.envelope + 1.0e-4) - 1.0, 0.0, 1.0);
++						modDb -= bp.spectralAmount * (ratio * 6.0 + crest * 4.0);
++					}
++
++					rt.dynamicGainDb = modDb;
++					if (std::abs(bp.gainDb + modDb - rt.lastEffectiveGainDb) > 0.15)
++					{
++						rebuildBandCoeffs(b, bp.gainDb + modDb, true);
++					}
++				}
++				else
++				{
++					rt.dynamicGainDb = 0.0;
++				}
++
++				switch (bp.placement)
++				{
++				case StereoPlacement::Stereo:
++					for (std::size_t s = 0; s < rt.stageCount; ++s)
++					{
++						l = rt.stateL[s].process(l, rt.coeffs[s]);
++						r = rt.stateR[s].process(r, rt.coeffs[s]);
++					}
++					break;
++				case StereoPlacement::Left:
++					for (std::size_t s = 0; s < rt.stageCount; ++s)
++					{
++						l = rt.stateL[s].process(l, rt.coeffs[s]);
++					}
++					break;
++				case StereoPlacement::Right:
++					for (std::size_t s = 0; s < rt.stageCount; ++s)
++					{
++						r = rt.stateR[s].process(r, rt.coeffs[s]);
++					}
++					break;
++				case StereoPlacement::Mid:
++				{
++					double mid = 0.5 * (l + r);
++					const double side = 0.5 * (l - r);
++					for (std::size_t s = 0; s < rt.stageCount; ++s)
++					{
++						mid = rt.stateL[s].process(mid, rt.coeffs[s]);
++					}
++					l = mid + side;
++					r = mid - side;
++					break;
++				}
++				case StereoPlacement::Side:
++				{
++					const double mid = 0.5 * (l + r);
++					double side = 0.5 * (l - r);
++					for (std::size_t s = 0; s < rt.stageCount; ++s)
++					{
++						side = rt.stateR[s].process(side, rt.coeffs[s]);
++					}
++					l = mid + side;
++					r = mid - side;
++					break;
++				}
++				}
++			}
++
++			// Global adaptive tilt
++			if (std::abs(m_global.globalTiltDb) > 1.0e-4)
++			{
++				l = m_tiltStateL.process(l, m_tiltCoeffs);
++				r = m_tiltStateR.process(r, m_tiltCoeffs);
++			}
++		}
++
++		// Character saturation & harmonic exciter
++		if (m_global.character != CharacterMode::Clean)
++		{
++			l = applyCharacter(l);
++			r = applyCharacter(r);
++		}
++		if (m_global.harmonicExciter > 1.0e-4)
++		{
++			l = applyExciter(l, m_exciterStateL);
++			r = applyExciter(r, m_exciterStateR);
++		}
++
++		// Auto-gain loudness compensation
++		if (m_global.autoGain)
++		{
++			const double postRms = std::sqrt(std::max(0.5 * (l * l + r * r), kEpsilon));
++			m_outRmsSq += rmsAlpha * (postRms * postRms - m_outRmsSq);
++			if (m_inRmsSq > 1.0e-8 && m_outRmsSq > 1.0e-8)
++			{
++				const double target = std::clamp(std::sqrt(m_inRmsSq / m_outRmsSq), 0.25, 4.0);
++				m_autoGainLinear += agSmooth * (target - m_autoGainLinear);
++				m_autoGainCompDb = linToDb(m_autoGainLinear);
++			}
++			l *= m_autoGainLinear;
++			r *= m_autoGainLinear;
++		}
++		else
++		{
++			m_autoGainLinear = 1.0;
++			m_autoGainCompDb = 0.0;
++		}
++
++		const double outL = sanitizeSample(l * outGainLin);
++		const double outR = sanitizeSample(r * outGainLin);
++		left[i] = static_cast<float>(outL);
++		right[i] = static_cast<float>(outR);
++
++		pushAnalyzerSamples(preL, preR, outL, outR);
++	}
++}
++
++double SpectralQ4Dsp::computeBandMagnitudeDb(std::size_t index, double freqHz, bool includeDynamic) const
++{
++	if (index >= kMaxBands || !m_bands[index].enabled || m_bands[index].muted)
++	{
++		return 0.0;
++	}
++	const double omega = kTwoPi * std::clamp(freqHz, kMinFreqHz, m_sampleRate * 0.495) / m_sampleRate;
++	const auto& rt = m_runtime[index];
++	double magSq = 1.0;
++
++	if (includeDynamic)
++	{
++		for (std::size_t s = 0; s < rt.stageCount; ++s)
++		{
++			magSq *= evalBiquadMagSq(rt.coeffs[s], omega);
++		}
++	}
++	else
++	{
++		const std::size_t stages = stageCountForSlope(m_bands[index].slope, m_bands[index].shape);
++		const double gainPerStage = (m_bands[index].shape == FilterShape::LowShelf
++			|| m_bands[index].shape == FilterShape::HighShelf
++			|| m_bands[index].shape == FilterShape::TiltShelf
++			|| m_bands[index].shape == FilterShape::FlatTilt)
++			? (m_bands[index].gainDb / static_cast<double>(std::max<std::size_t>(1, stages)))
++			: m_bands[index].gainDb;
++		const bool nat = (m_global.mode == ProcessingMode::NaturalPhase);
++		for (std::size_t s = 0; s < stages; ++s)
++		{
++			const bool firstOrder = (s == 0 && (m_bands[index].slope == Slope::dB6
++				|| m_bands[index].slope == Slope::dB18
++				|| m_bands[index].slope == Slope::dB30));
++			const auto c = makeBiquad(m_bands[index].shape, m_bands[index].freqHz,
++				m_bands[index].q, gainPerStage, m_sampleRate, nat, firstOrder);
++			magSq *= evalBiquadMagSq(c, omega);
++		}
++	}
++
++	return 10.0 * std::log10(std::max(magSq, kEpsilon));
++}
++
++double SpectralQ4Dsp::computeCompositeMagnitudeDb(double freqHz, bool includeDynamic) const
++{
++	double totalDb = 0.0;
++	for (std::size_t b = 0; b < kMaxBands; ++b)
++	{
++		totalDb += computeBandMagnitudeDb(b, freqHz, includeDynamic);
++	}
++	if (std::abs(m_global.globalTiltDb) > 1.0e-4)
++	{
++		const double omega = kTwoPi * std::clamp(freqHz, kMinFreqHz, m_sampleRate * 0.495) / m_sampleRate;
++		totalDb += 10.0 * std::log10(std::max(evalBiquadMagSq(m_tiltCoeffs, omega), kEpsilon));
++	}
++	return totalDb;
++}
++
++double SpectralQ4Dsp::lastBandDynamicGainDb(std::size_t index) const
++{
++	if (index >= kMaxBands)
++	{
++		return 0.0;
++	}
++	return m_runtime[index].dynamicGainDb;
++}
++
++double SpectralQ4Dsp::binToFreqHz(std::size_t bin) const
++{
++	return static_cast<double>(bin) * m_sampleRate / static_cast<double>(kFftSize);
++}
++
++const char* SpectralQ4Dsp::shapeName(FilterShape shape)
++{
++	switch (shape)
++	{
++	case FilterShape::Bell: return "Bell";
++	case FilterShape::LowShelf: return "Low Shelf";
++	case FilterShape::HighShelf: return "High Shelf";
++	case FilterShape::LowCut: return "Low Cut";
++	case FilterShape::HighCut: return "High Cut";
++	case FilterShape::Notch: return "Notch";
++	case FilterShape::BandPass: return "Band Pass";
++	case FilterShape::TiltShelf: return "Tilt Shelf";
++	case FilterShape::FlatTilt: return "Flat Tilt";
++	case FilterShape::AllPass: return "All-Pass";
++	}
++	return "Bell";
++}
++
++const char* SpectralQ4Dsp::slopeName(Slope slope)
++{
++	switch (slope)
++	{
++	case Slope::dB6: return "6 dB/oct";
++	case Slope::dB12: return "12 dB/oct";
++	case Slope::dB18: return "18 dB/oct";
++	case Slope::dB24: return "24 dB/oct";
++	case Slope::dB30: return "30 dB/oct";
++	case Slope::dB36: return "36 dB/oct";
++	case Slope::dB48: return "48 dB/oct";
++	case Slope::dB72: return "72 dB/oct";
++	case Slope::dB96: return "96 dB/oct";
++	}
++	return "12 dB/oct";
++}
++
++const char* SpectralQ4Dsp::placementName(StereoPlacement placement)
++{
++	switch (placement)
++	{
++	case StereoPlacement::Stereo: return "Stereo";
++	case StereoPlacement::Left: return "Left";
++	case StereoPlacement::Right: return "Right";
++	case StereoPlacement::Mid: return "Mid";
++	case StereoPlacement::Side: return "Side";
++	}
++	return "Stereo";
++}
++
++const char* SpectralQ4Dsp::modeName(ProcessingMode mode)
++{
++	switch (mode)
++	{
++	case ProcessingMode::ZeroLatency: return "Zero Latency";
++	case ProcessingMode::NaturalPhase: return "Natural Phase";
++	case ProcessingMode::LinearPhase: return "Linear Phase";
++	}
++	return "Zero Latency";
++}
++
++const char* SpectralQ4Dsp::characterName(CharacterMode character)
++{
++	switch (character)
++	{
++	case CharacterMode::Clean: return "Clean";
++	case CharacterMode::Subtle: return "Subtle";
++	case CharacterMode::Warm: return "Warm";
++	}
++	return "Clean";
++}
++
++const char* SpectralQ4Dsp::presetName(QuickPreset preset)
++{
++	switch (preset)
++	{
++	case QuickPreset::Flat: return "Flat / Reset";
++	case QuickPreset::CleanSubCut: return "Clean Sub Cut";
++	case QuickPreset::RiddimMetallicTame: return "Riddim Metallic Tame";
++	case QuickPreset::PunchyKickSubPocket: return "Punchy Kick / Sub Pocket";
++	case QuickPreset::VocalAirPresence: return "Vocal Air & Presence";
++	case QuickPreset::MasteringTilt: return "Mastering Tilt";
++	}
++	return "Flat / Reset";
++}
++
++int SpectralQ4Dsp::slopeDbPerOct(Slope slope)
++{
++	switch (slope)
++	{
++	case Slope::dB6: return 6;
++	case Slope::dB12: return 12;
++	case Slope::dB18: return 18;
++	case Slope::dB24: return 24;
++	case Slope::dB30: return 30;
++	case Slope::dB36: return 36;
++	case Slope::dB48: return 48;
++	case Slope::dB72: return 72;
++	case Slope::dB96: return 96;
++	}
++	return 12;
++}
++
++double SpectralQ4Dsp::computeMaskingIndex(const std::array<float, kSpectrumBins>& aDb,
++	const std::array<float, kSpectrumBins>& bDb,
++	std::size_t startBin,
++	std::size_t endBin)
++{
++	const std::size_t end = std::min(endBin, kSpectrumBins);
++	if (startBin >= end)
++	{
++		return 0.0;
++	}
++	double overlapSum = 0.0;
++	double normSum = 0.0;
++	for (std::size_t i = startBin; i < end; ++i)
++	{
++		const double ea = std::max(0.0, static_cast<double>(aDb[i]) + 72.0);
++		const double eb = std::max(0.0, static_cast<double>(bDb[i]) + 72.0);
++		overlapSum += std::min(ea, eb);
++		normSum += std::max(ea, eb);
++	}
++	return (normSum > kEpsilon) ? std::clamp(overlapSum / normSum, 0.0, 1.0) : 0.0;
++}
++
++void SpectralQ4Dsp::rebuildBandCoeffs(std::size_t index, double gainOverrideDb, bool useOverride)
++{
++	if (index >= kMaxBands)
++	{
++		return;
++	}
++	const auto& bp = m_bands[index];
++	auto& rt = m_runtime[index];
++	const double effectiveGain = std::clamp(useOverride ? gainOverrideDb : bp.gainDb, kMinGainDb, kMaxGainDb);
++	rt.lastEffectiveGainDb = effectiveGain;
++
++	const std::size_t stages = stageCountForSlope(bp.slope, bp.shape);
++	rt.stageCount = stages;
++	const bool nat = (m_global.mode == ProcessingMode::NaturalPhase);
++
++	const bool isSteepCut = (bp.shape == FilterShape::LowCut || bp.shape == FilterShape::HighCut);
++	const bool isShelfOrTilt = (bp.shape == FilterShape::LowShelf || bp.shape == FilterShape::HighShelf
++		|| bp.shape == FilterShape::TiltShelf || bp.shape == FilterShape::FlatTilt);
++
++	const double gainPerStage = isShelfOrTilt
++		? (effectiveGain / static_cast<double>(std::max<std::size_t>(1, stages)))
++		: effectiveGain;
++
++	for (std::size_t s = 0; s < stages; ++s)
++	{
++		const bool firstOrderOnly = (s == 0 && (bp.slope == Slope::dB6
++			|| bp.slope == Slope::dB18
++			|| bp.slope == Slope::dB30));
++		double stageQ = bp.q;
++		if (isSteepCut && stages > 1 && !firstOrderOnly)
++		{
++			// Distribute Butterworth poles across cascaded biquad stages for smooth, flat passband
++			const double idx = static_cast<double>(s) + 0.5;
++			const double denom = 2.0 * static_cast<double>(stages);
++			const double butterQ = 1.0 / (2.0 * std::cos(kPi * idx / denom));
++			stageQ = (s == stages - 1) ? std::max(0.5, butterQ * (bp.q / 0.70710678)) : butterQ;
++		}
++		rt.coeffs[s] = makeBiquad(bp.shape, bp.freqHz, stageQ, gainPerStage, m_sampleRate, nat, firstOrderOnly);
++	}
++
++	// Sidechain band-pass detector centered on band frequency
++	rt.detCoeffs = makeBiquad(FilterShape::BandPass, bp.freqHz, std::clamp(bp.q, 0.7, 6.0), 0.0, m_sampleRate, false, false);
++}
++
++void SpectralQ4Dsp::rebuildAllCoeffs()
++{
++	for (std::size_t b = 0; b < kMaxBands; ++b)
++	{
++		rebuildBandCoeffs(b, m_bands[b].gainDb, false);
++	}
++	m_tiltCoeffs = makeBiquad(FilterShape::TiltShelf, 1000.0, 0.65, m_global.globalTiltDb, m_sampleRate, false, false);
++	m_firDirty = true;
++}
++
++void SpectralQ4Dsp::rebuildLinearPhaseKernel()
++{
++	// Frequency-sampling symmetric FIR design with Hann window for true linear phase
++	constexpr std::size_t half = kLinearFirTaps / 2;
++	constexpr std::size_t samples = 256;
++	std::array<double, samples> mag{};
++	for (std::size_t k = 0; k < samples; ++k)
++	{
++		const double f = (static_cast<double>(k) / static_cast<double>(samples)) * (m_sampleRate * 0.5);
++		const double db = computeCompositeMagnitudeDb(std::max(kMinFreqHz, f), false);
++		mag[k] = dbToLin(std::clamp(db, -60.0, 24.0));
++	}
++
++	for (std::size_t n = 0; n < kLinearFirTaps; ++n)
++	{
++		const double m = static_cast<double>(n) - static_cast<double>(half);
++		double sum = mag[0];
++		for (std::size_t k = 1; k < samples; ++k)
++		{
++			const double angle = kPi * static_cast<double>(k) * m / static_cast<double>(samples);
++			sum += 2.0 * mag[k] * std::cos(angle);
++		}
++		const double win = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(n) / static_cast<double>(kLinearFirTaps - 1)));
++		m_firKernel[n] = (sum / static_cast<double>(2 * samples)) * win;
++	}
++	m_firDirty = false;
++}
++
++void SpectralQ4Dsp::pushAnalyzerSamples(double preL, double preR, double postL, double postR)
++{
++	m_preRing[m_ringPos] = 0.5 * (preL + preR);
++	m_postRing[m_ringPos] = 0.5 * (postL + postR);
++	m_ringPos = (m_ringPos + 1) % kFftSize;
++	++m_samplesSinceFft;
++	if (m_samplesSinceFft >= kFftSize / 2)
++	{
++		m_samplesSinceFft = 0;
++		updateSpectrums();
++	}
++}
++
++void SpectralQ4Dsp::updateSpectrums()
++{
++	auto runOne = [this](const std::array<double, kFftSize>& ring, std::array<float, kSpectrumBins>& outDb) {
++		for (std::size_t i = 0; i < kFftSize; ++i)
++		{
++			const std::size_t idx = (m_ringPos + i) % kFftSize;
++			m_fftWork[i] = std::complex<double>(ring[idx] * m_hannWindow[i], 0.0);
++		}
++		radix2Fft(m_fftWork);
++		constexpr double norm = 2.0 / static_cast<double>(kFftSize);
++		for (std::size_t b = 0; b < kSpectrumBins; ++b)
++		{
++			const double db = std::clamp(linToDb(std::abs(m_fftWork[b]) * norm), -96.0, 12.0);
++			const float target = static_cast<float>(db);
++			// Fast attack, smooth falloff ballistics
++			outDb[b] = (target > outDb[b]) ? (0.65f * outDb[b] + 0.35f * target)
++				: (0.88f * outDb[b] + 0.12f * target);
++		}
++	};
++
++	runOne(m_preRing, m_preSpectrumDb);
++	runOne(m_postRing, m_postSpectrumDb);
++}
++
++double SpectralQ4Dsp::applyCharacter(double x) const
++{
++	if (m_global.character == CharacterMode::Subtle)
++	{
++		// Gentle odd/even warmth
++		const double drive = 1.08;
++		return std::tanh(x * drive) / drive + 0.015 * x * x * (x > 0.0 ? 1.0 : -1.0);
++	}
++	if (m_global.character == CharacterMode::Warm)
++	{
++		const double drive = 1.35;
++		return std::tanh(x * drive) / drive + 0.03 * std::tanh(x * 2.0) * 0.15;
++	}
++	return x;
++}
++
++double SpectralQ4Dsp::applyExciter(double x, double& hpState)
++{
++	const double hp = x - hpState;
++	hpState += 0.12 * hp;
++	const double sat = std::tanh(hp * 2.2) - hp;
++	return x + m_global.harmonicExciter * 0.45 * sat;
++}
++
++std::size_t SpectralQ4Dsp::stageCountForSlope(Slope slope, FilterShape shape)
++{
++	if (shape == FilterShape::Bell || shape == FilterShape::Notch
++		|| shape == FilterShape::BandPass || shape == FilterShape::AllPass)
++	{
++		return 1;
++	}
++	switch (slope)
++	{
++	case Slope::dB6:
++	case Slope::dB12: return 1;
++	case Slope::dB18:
++	case Slope::dB24: return 2;
++	case Slope::dB30:
++	case Slope::dB36: return 3;
++	case Slope::dB48: return 4;
++	case Slope::dB72: return 6;
++	case Slope::dB96: return 8;
++	}
++	return 1;
++}
++
++BiquadCoeffs SpectralQ4Dsp::makeBiquad(FilterShape shape, double freqHz, double q, double gainDb,
++	double sampleRate, bool naturalPhase, bool firstOrderOnly)
++{
++	const double f = std::clamp(freqHz, kMinFreqHz, sampleRate * 0.49);
++	const double w0 = kTwoPi * f / sampleRate;
++	const double cosw = std::cos(w0);
++	const double sinw = std::sin(w0);
++	double safeQ = std::clamp(q, kMinQ, kMaxQ);
++	if (naturalPhase)
++	{
++		// Slight Nyquist Q de-cramping approximation for more natural analog-like bell tails
++		const double ratio = f / (sampleRate * 0.5);
++		safeQ *= (1.0 + 0.18 * ratio * ratio);
++	}
++	const double alpha = sinw / (2.0 * safeQ);
++	const double A = std::pow(10.0, gainDb / 40.0);
++	const double sqrtA2alpha = 2.0 * std::sqrt(A) * alpha;
++
++	BiquadCoeffs out;
++
++	if (firstOrderOnly && (shape == FilterShape::LowCut || shape == FilterShape::HighCut))
++	{
++		const double t = std::tan(w0 * 0.5);
++		const double norm = 1.0 / (1.0 + t);
++		if (shape == FilterShape::LowCut)
++		{
++			out.b0 = norm;
++			out.b1 = -norm;
++			out.b2 = 0.0;
++			out.a1 = (t - 1.0) * norm;
++			out.a2 = 0.0;
++		}
++		else
++		{
++			out.b0 = t * norm;
++			out.b1 = t * norm;
++			out.b2 = 0.0;
++			out.a1 = (t - 1.0) * norm;
++			out.a2 = 0.0;
++		}
++		return out;
++	}
++
++	double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
++
++	switch (shape)
++	{
++	case FilterShape::Bell:
++		b0 = 1.0 + alpha * A;
++		b1 = -2.0 * cosw;
++		b2 = 1.0 - alpha * A;
++		a0 = 1.0 + alpha / A;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha / A;
++		break;
++	case FilterShape::LowShelf:
++		b0 = A * ((A + 1.0) - (A - 1.0) * cosw + sqrtA2alpha);
++		b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw);
++		b2 = A * ((A + 1.0) - (A - 1.0) * cosw - sqrtA2alpha);
++		a0 = (A + 1.0) + (A - 1.0) * cosw + sqrtA2alpha;
++		a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
++		a2 = (A + 1.0) + (A - 1.0) * cosw - sqrtA2alpha;
++		break;
++	case FilterShape::HighShelf:
++		b0 = A * ((A + 1.0) + (A - 1.0) * cosw + sqrtA2alpha);
++		b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw);
++		b2 = A * ((A + 1.0) + (A - 1.0) * cosw - sqrtA2alpha);
++		a0 = (A + 1.0) - (A - 1.0) * cosw + sqrtA2alpha;
++		a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw);
++		a2 = (A + 1.0) - (A - 1.0) * cosw - sqrtA2alpha;
++		break;
++	case FilterShape::LowCut:
++		b0 = (1.0 + cosw) * 0.5;
++		b1 = -(1.0 + cosw);
++		b2 = (1.0 + cosw) * 0.5;
++		a0 = 1.0 + alpha;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha;
++		break;
++	case FilterShape::HighCut:
++		b0 = (1.0 - cosw) * 0.5;
++		b1 = 1.0 - cosw;
++		b2 = (1.0 - cosw) * 0.5;
++		a0 = 1.0 + alpha;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha;
++		break;
++	case FilterShape::Notch:
++		b0 = 1.0;
++		b1 = -2.0 * cosw;
++		b2 = 1.0;
++		a0 = 1.0 + alpha;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha;
++		break;
++	case FilterShape::BandPass:
++		b0 = alpha;
++		b1 = 0.0;
++		b2 = -alpha;
++		a0 = 1.0 + alpha;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha;
++		break;
++	case FilterShape::TiltShelf:
++	case FilterShape::FlatTilt:
++	{
++		// Symmetric pivot tilt: boost highs by +gainDb/2, cut lows by -gainDb/2
++		const double halfA = std::pow(10.0, (gainDb * 0.5) / 40.0);
++		const double halfS = 2.0 * std::sqrt(halfA) * alpha;
++		const double loGain = std::pow(10.0, (-gainDb * 0.5) / 40.0);
++		const double effA = halfA / loGain;
++		b0 = effA * ((effA + 1.0) + (effA - 1.0) * cosw + halfS);
++		b1 = -2.0 * effA * ((effA - 1.0) + (effA + 1.0) * cosw);
++		b2 = effA * ((effA + 1.0) + (effA - 1.0) * cosw - halfS);
++		a0 = (effA + 1.0) - (effA - 1.0) * cosw + halfS;
++		a1 = 2.0 * ((effA - 1.0) - (effA + 1.0) * cosw);
++		a2 = (effA + 1.0) - (effA - 1.0) * cosw - halfS;
++		break;
++	}
++	case FilterShape::AllPass:
++		b0 = 1.0 - alpha;
++		b1 = -2.0 * cosw;
++		b2 = 1.0 + alpha;
++		a0 = 1.0 + alpha;
++		a1 = -2.0 * cosw;
++		a2 = 1.0 - alpha;
++		break;
++	}
++
++	const double invA0 = 1.0 / std::max(std::abs(a0), kEpsilon) * (a0 >= 0.0 ? 1.0 : -1.0);
++	out.b0 = b0 * invA0;
++	out.b1 = b1 * invA0;
++	out.b2 = b2 * invA0;
++	out.a1 = a1 * invA0;
++	out.a2 = a2 * invA0;
++	return out;
++}
++
++double SpectralQ4Dsp::evalBiquadMagSq(const BiquadCoeffs& c, double omega)
++{
++	const std::complex<double> z1(std::cos(-omega), std::sin(-omega));
++	const std::complex<double> z2 = z1 * z1;
++	const std::complex<double> num = c.b0 + c.b1 * z1 + c.b2 * z2;
++	const std::complex<double> den = 1.0 + c.a1 * z1 + c.a2 * z2;
++	const double d = std::norm(den);
++	return (d > kEpsilon) ? (std::norm(num) / d) : 1.0;
++}
++
++void SpectralQ4Dsp::radix2Fft(std::array<std::complex<double>, kFftSize>& buf)
++{
++	// Bit-reversal permutation
++	std::size_t j = 0;
++	for (std::size_t i = 1; i < kFftSize; ++i)
++	{
++		std::size_t bit = kFftSize >> 1;
++		for (; j & bit; bit >>= 1)
++		{
++			j ^= bit;
++		}
++		j ^= bit;
++		if (i < j)
++		{
++			std::swap(buf[i], buf[j]);
++		}
++	}
++
++	// Iterative Cooley-Tukey butterflies
++	for (std::size_t len = 2; len <= kFftSize; len <<= 1)
++	{
++		const double ang = -kTwoPi / static_cast<double>(len);
++		const std::complex<double> wlen(std::cos(ang), std::sin(ang));
++		for (std::size_t i = 0; i < kFftSize; i += len)
++		{
++			std::complex<double> w(1.0, 0.0);
++			const std::size_t half = len >> 1;
++			for (std::size_t k = 0; k < half; ++k)
++			{
++				const auto u = buf[i + k];
++				const auto v = buf[i + k + half] * w;
++				buf[i + k] = u + v;
++				buf[i + k + half] = u - v;
++				w *= wlen;
++			}
++		}
++	}
++}
++
++} // namespace lmms::spectralq4
+--- a/plugins/SpectralQ4/SpectralQ4Effect.h
++++ b/plugins/SpectralQ4/SpectralQ4Effect.h
+@@ -0,0 +1,52 @@
++/*
++ * SpectralQ4Effect.h - LMMS native effect plugin wrapper for SpectralQ4
++ *
++ * Clean-room original EQ plugin inspired by modern dynamic/spectral mastering EQs.
++ */
++
++#ifndef LMMS_SPECTRALQ4_EFFECT_H
++#define LMMS_SPECTRALQ4_EFFECT_H
++
++#include "Effect.h"
++#include "SpectralQ4Controls.h"
++#include "SpectralQ4Dsp.h"
++
++#include <mutex>
++#include <vector>
++
++namespace lmms
++{
++
++class SpectralQ4Effect : public Effect
++{
++public:
++	SpectralQ4Effect(Model* parent, const Descriptor::SubPluginFeatures::Key* key);
++	~SpectralQ4Effect() override = default;
++
++	ProcessStatus processImpl(SampleFrame* buf, const f_cnt_t frames) override;
++
++	EffectControls* controls() override
++	{
++		return &m_controls;
++	}
++
++	spectralq4::SpectralQ4Dsp& dsp() { return m_dsp; }
++	const spectralq4::SpectralQ4Dsp& dsp() const { return m_dsp; }
++
++	void syncBandToDsp(std::size_t index, const spectralq4::BandParams& params);
++	void syncGlobalToDsp(const spectralq4::GlobalParams& params);
++	void applyPreset(spectralq4::QuickPreset preset);
++	void fitSketchCurve(const std::vector<double>& freqsHz, const std::vector<double>& gainsDb);
++
++private:
++	SpectralQ4Controls m_controls;
++	spectralq4::SpectralQ4Dsp m_dsp;
++	std::vector<float> m_scratchL;
++	std::vector<float> m_scratchR;
++	double m_lastSampleRate = 0.0;
++	std::mutex m_dspMutex;
++};
++
++} // namespace lmms
++
++#endif // LMMS_SPECTRALQ4_EFFECT_H
+--- a/plugins/SpectralQ4/SpectralQ4Effect.cpp
++++ b/plugins/SpectralQ4/SpectralQ4Effect.cpp
+@@ -0,0 +1,124 @@
++/*
++ * SpectralQ4Effect.cpp - LMMS native effect plugin wrapper for SpectralQ4
++ */
++
++#include "SpectralQ4Effect.h"
++
++#include "Engine.h"
++#include "embed.h"
++#include "plugin_export.h"
++
++#include <algorithm>
++
++namespace lmms
++{
++
++extern "C"
++{
++
++Plugin::Descriptor PLUGIN_EXPORT spectralq4_plugin_descriptor =
++{
++	LMMS_STRINGIFY(PLUGIN_NAME),
++	"SpectralQ4",
++	QT_TRANSLATE_NOOP("PluginBrowser", "24-band 64-bit dynamic & spectral EQ with EQ Sketch and M/S"),
++	"LMMS SpectralQ4 Contributors",
++	0x0100,
++	Plugin::Type::Effect,
++	new PixmapLoader("lmms-plugin-logo"),
++	nullptr,
++	nullptr,
++};
++
++} // extern "C"
++
++SpectralQ4Effect::SpectralQ4Effect(Model* parent, const Plugin::Descriptor::SubPluginFeatures::Key* key)
++	: Effect(&spectralq4_plugin_descriptor, parent, key)
++	, m_controls(this)
++{
++	const double sr = static_cast<double>(Engine::audioEngine()->outputSampleRate());
++	m_lastSampleRate = (sr > 1000.0) ? sr : 44100.0;
++	m_dsp.prepare(m_lastSampleRate);
++	m_scratchL.resize(2048, 0.0f);
++	m_scratchR.resize(2048, 0.0f);
++}
++
++Effect::ProcessStatus SpectralQ4Effect::processImpl(SampleFrame* buf, const f_cnt_t frames)
++{
++	if (frames <= 0)
++	{
++		return ProcessStatus::ContinueIfNotQuiet;
++	}
++
++	const auto count = static_cast<std::size_t>(frames);
++	if (m_scratchL.size() < count)
++	{
++		m_scratchL.resize(count, 0.0f);
++		m_scratchR.resize(count, 0.0f);
++	}
++
++	const double sr = static_cast<double>(Engine::audioEngine()->outputSampleRate());
++	if (sr > 1000.0 && std::abs(sr - m_lastSampleRate) > 1.0)
++	{
++		std::lock_guard<std::mutex> lock(m_dspMutex);
++		m_lastSampleRate = sr;
++		m_dsp.prepare(sr);
++	}
++
++	for (f_cnt_t f = 0; f < frames; ++f)
++	{
++		m_scratchL[static_cast<std::size_t>(f)] = buf[f][0];
++		m_scratchR[static_cast<std::size_t>(f)] = buf[f][1];
++	}
++
++	{
++		std::lock_guard<std::mutex> lock(m_dspMutex);
++		m_dsp.processBlock(m_scratchL.data(), m_scratchR.data(), count);
++	}
++
++	const float wet = wetLevel();
++	const float dry = dryLevel();
++	for (f_cnt_t f = 0; f < frames; ++f)
++	{
++		const auto idx = static_cast<std::size_t>(f);
++		buf[f][0] = buf[f][0] * dry + m_scratchL[idx] * wet;
++		buf[f][1] = buf[f][1] * dry + m_scratchR[idx] * wet;
++	}
++
++	return ProcessStatus::ContinueIfNotQuiet;
++}
++
++void SpectralQ4Effect::syncBandToDsp(std::size_t index, const spectralq4::BandParams& params)
++{
++	std::lock_guard<std::mutex> lock(m_dspMutex);
++	m_dsp.setBandParams(index, params);
++}
++
++void SpectralQ4Effect::syncGlobalToDsp(const spectralq4::GlobalParams& params)
++{
++	std::lock_guard<std::mutex> lock(m_dspMutex);
++	m_dsp.setGlobalParams(params);
++}
++
++void SpectralQ4Effect::applyPreset(spectralq4::QuickPreset preset)
++{
++	std::lock_guard<std::mutex> lock(m_dspMutex);
++	m_dsp.applyQuickPreset(preset);
++}
++
++void SpectralQ4Effect::fitSketchCurve(const std::vector<double>& freqsHz, const std::vector<double>& gainsDb)
++{
++	std::lock_guard<std::mutex> lock(m_dspMutex);
++	m_dsp.fitBandsFromSketchCurve(freqsHz, gainsDb, 8);
++}
++
++extern "C"
++{
++
++PLUGIN_EXPORT Plugin* lmms_plugin_main(Model* parent, void* data)
++{
++	return new SpectralQ4Effect(parent, static_cast<const Plugin::Descriptor::SubPluginFeatures::Key*>(data));
++}
++
++} // extern "C"
++
++} // namespace lmms
+--- a/plugins/SpectralQ4/SpectralQ4Controls.h
++++ b/plugins/SpectralQ4/SpectralQ4Controls.h
+@@ -0,0 +1,46 @@
++/*
++ * SpectralQ4Controls.h - LMMS EffectControls for SpectralQ4 (serialization & UI bridge)
++ */
++
++#ifndef LMMS_SPECTRALQ4_CONTROLS_H
++#define LMMS_SPECTRALQ4_CONTROLS_H
++
++#include "EffectControls.h"
++#include "SpectralQ4Dsp.h"
++
++namespace lmms
++{
++
++class SpectralQ4Effect;
++
++class SpectralQ4Controls : public EffectControls
++{
++	Q_OBJECT
++public:
++	explicit SpectralQ4Controls(SpectralQ4Effect* effect);
++	~SpectralQ4Controls() override = default;
++
++	void saveSettings(QDomDocument& doc, QDomElement& parent) override;
++	void loadSettings(const QDomElement& parent) override;
++
++	inline QString nodeName() const override
++	{
++		return "SpectralQ4";
++	}
++
++	int controlCount() override
++	{
++		return static_cast<int>(spectralq4::kMaxBands * 6 + 6);
++	}
++
++	gui::EffectControlDialog* createView() override;
++
++	SpectralQ4Effect* effect() const { return m_effect; }
++
++private:
++	SpectralQ4Effect* m_effect;
++};
++
++} // namespace lmms
++
++#endif // LMMS_SPECTRALQ4_CONTROLS_H
+--- a/plugins/SpectralQ4/SpectralQ4Controls.cpp
++++ b/plugins/SpectralQ4/SpectralQ4Controls.cpp
+@@ -0,0 +1,109 @@
++/*
++ * SpectralQ4Controls.cpp - XML save/load & view creation for SpectralQ4
++ */
++
++#include "SpectralQ4Controls.h"
++#include "SpectralQ4Dialog.h"
++#include "SpectralQ4Effect.h"
++
++#include <QDomDocument>
++#include <QDomElement>
++
++namespace lmms
++{
++
++SpectralQ4Controls::SpectralQ4Controls(SpectralQ4Effect* effect)
++	: EffectControls(effect)
++	, m_effect(effect)
++{
++}
++
++void SpectralQ4Controls::saveSettings(QDomDocument& doc, QDomElement& parent)
++{
++	const auto& g = m_effect->dsp().globalParams();
++	parent.setAttribute("mode", static_cast<int>(g.mode));
++	parent.setAttribute("character", static_cast<int>(g.character));
++	parent.setAttribute("autoGain", g.autoGain ? 1 : 0);
++	parent.setAttribute("outputGainDb", g.outputGainDb);
++	parent.setAttribute("globalTiltDb", g.globalTiltDb);
++	parent.setAttribute("harmonicExciter", g.harmonicExciter);
++	parent.setAttribute("bypassed", g.bypassed ? 1 : 0);
++
++	for (std::size_t i = 0; i < spectralq4::kMaxBands; ++i)
++	{
++		const auto& b = m_effect->dsp().bandParams(i);
++		QDomElement be = doc.createElement("band");
++		be.setAttribute("index", static_cast<int>(i));
++		be.setAttribute("enabled", b.enabled ? 1 : 0);
++		be.setAttribute("solo", b.solo ? 1 : 0);
++		be.setAttribute("muted", b.muted ? 1 : 0);
++		be.setAttribute("shape", static_cast<int>(b.shape));
++		be.setAttribute("slope", static_cast<int>(b.slope));
++		be.setAttribute("placement", static_cast<int>(b.placement));
++		be.setAttribute("freqHz", b.freqHz);
++		be.setAttribute("gainDb", b.gainDb);
++		be.setAttribute("q", b.q);
++		be.setAttribute("dynamicEnabled", b.dynamicEnabled ? 1 : 0);
++		be.setAttribute("dynamicRangeDb", b.dynamicRangeDb);
++		be.setAttribute("dynamicThresholdDb", b.dynamicThresholdDb);
++		be.setAttribute("dynamicAutoThreshold", b.dynamicAutoThreshold ? 1 : 0);
++		be.setAttribute("attackMs", b.attackMs);
++		be.setAttribute("releaseMs", b.releaseMs);
++		be.setAttribute("spectralEnabled", b.spectralEnabled ? 1 : 0);
++		be.setAttribute("spectralAmount", b.spectralAmount);
++		parent.appendChild(be);
++	}
++}
++
++void SpectralQ4Controls::loadSettings(const QDomElement& parent)
++{
++	spectralq4::GlobalParams g;
++	g.mode = static_cast<spectralq4::ProcessingMode>(parent.attribute("mode", "0").toInt());
++	g.character = static_cast<spectralq4::CharacterMode>(parent.attribute("character", "0").toInt());
++	g.autoGain = (parent.attribute("autoGain", "0").toInt() != 0);
++	g.outputGainDb = parent.attribute("outputGainDb", "0.0").toDouble();
++	g.globalTiltDb = parent.attribute("globalTiltDb", "0.0").toDouble();
++	g.harmonicExciter = parent.attribute("harmonicExciter", "0.0").toDouble();
++	g.bypassed = (parent.attribute("bypassed", "0").toInt() != 0);
++	m_effect->syncGlobalToDsp(g);
++
++	QDomNode node = parent.firstChild();
++	while (!node.isNull())
++	{
++		QDomElement be = node.toElement();
++		if (!be.isNull() && be.tagName() == "band")
++		{
++			const int idx = be.attribute("index", "-1").toInt();
++			if (idx >= 0 && static_cast<std::size_t>(idx) < spectralq4::kMaxBands)
++			{
++				spectralq4::BandParams b;
++				b.enabled = (be.attribute("enabled", "0").toInt() != 0);
++				b.solo = (be.attribute("solo", "0").toInt() != 0);
++				b.muted = (be.attribute("muted", "0").toInt() != 0);
++				b.shape = static_cast<spectralq4::FilterShape>(be.attribute("shape", "0").toInt());
++				b.slope = static_cast<spectralq4::Slope>(be.attribute("slope", "1").toInt());
++				b.placement = static_cast<spectralq4::StereoPlacement>(be.attribute("placement", "0").toInt());
++				b.freqHz = be.attribute("freqHz", "1000.0").toDouble();
++				b.gainDb = be.attribute("gainDb", "0.0").toDouble();
++				b.q = be.attribute("q", "1.0").toDouble();
++				b.dynamicEnabled = (be.attribute("dynamicEnabled", "0").toInt() != 0);
++				b.dynamicRangeDb = be.attribute("dynamicRangeDb", "0.0").toDouble();
++				b.dynamicThresholdDb = be.attribute("dynamicThresholdDb", "-18.0").toDouble();
++				b.dynamicAutoThreshold = (be.attribute("dynamicAutoThreshold", "1").toInt() != 0);
++				b.attackMs = be.attribute("attackMs", "10.0").toDouble();
++				b.releaseMs = be.attribute("releaseMs", "120.0").toDouble();
++				b.spectralEnabled = (be.attribute("spectralEnabled", "0").toInt() != 0);
++				b.spectralAmount = be.attribute("spectralAmount", "0.5").toDouble();
++				m_effect->syncBandToDsp(static_cast<std::size_t>(idx), b);
++			}
++		}
++		node = node.nextSibling();
++	}
++}
++
++gui::EffectControlDialog* SpectralQ4Controls::createView()
++{
++	return new gui::SpectralQ4Dialog(this);
++}
++
++} // namespace lmms
+--- a/plugins/SpectralQ4/SpectralQ4Dialog.h
++++ b/plugins/SpectralQ4/SpectralQ4Dialog.h
+@@ -0,0 +1,115 @@
++/*
++ * SpectralQ4Dialog.h - modern dark obsidian custom Qt UI for SpectralQ4
++ *                      with interactive EQ curve, FFT spectrum, dynamic rings,
++ *                      and freehand EQ Sketch drawing.
++ */
++
++#ifndef LMMS_GUI_SPECTRALQ4_DIALOG_H
++#define LMMS_GUI_SPECTRALQ4_DIALOG_H
++
++#include "EffectControlDialog.h"
++#include "SpectralQ4Dsp.h"
++
++#include <QPointF>
++#include <QWidget>
++#include <vector>
++
++class QCheckBox;
++class QComboBox;
++class QDoubleSpinBox;
++class QPushButton;
++class QTimer;
++
++namespace lmms
++{
++class SpectralQ4Controls;
++
++namespace gui
++{
++
++class SpectralQ4CurveWidget : public QWidget
++{
++	Q_OBJECT
++public:
++	explicit SpectralQ4CurveWidget(SpectralQ4Controls* controls, QWidget* parent = nullptr);
++
++	void setSelectedBand(int index);
++	int selectedBand() const { return m_selectedBand; }
++	void setSketchMode(bool enabled);
++	bool sketchMode() const { return m_sketchMode; }
++
++signals:
++	void bandSelected(int index);
++	void bandChanged(int index);
++
++protected:
++	void paintEvent(QPaintEvent* event) override;
++	void mousePressEvent(QMouseEvent* event) override;
++	void mouseMoveEvent(QMouseEvent* event) override;
++	void mouseReleaseEvent(QMouseEvent* event) override;
++	void mouseDoubleClickEvent(QMouseEvent* event) override;
++	void wheelEvent(QWheelEvent* event) override;
++
++private:
++	double xToFreq(double x) const;
++	double freqToX(double freq) const;
++	double yToDb(double y) const;
++	double dbToY(double db) const;
++	int hitTestBand(const QPointF& pt) const;
++
++	SpectralQ4Controls* m_controls;
++	int m_selectedBand = 0;
++	int m_dragBand = -1;
++	bool m_sketchMode = false;
++	bool m_sketching = false;
++	std::vector<QPointF> m_sketchPoints;
++};
++
++class SpectralQ4Dialog : public EffectControlDialog
++{
++	Q_OBJECT
++public:
++	explicit SpectralQ4Dialog(SpectralQ4Controls* controls);
++	~SpectralQ4Dialog() override = default;
++
++private slots:
++	void refreshInspector();
++	void applyInspectorToBand();
++	void applyGlobalBar();
++
++private:
++	SpectralQ4Controls* m_controls;
++	SpectralQ4CurveWidget* m_curveWidget = nullptr;
++	QTimer* m_refreshTimer = nullptr;
++	bool m_updatingUi = false;
++
++	// Global top bar
++	QComboBox* m_modeCombo = nullptr;
++	QComboBox* m_charCombo = nullptr;
++	QComboBox* m_presetCombo = nullptr;
++	QCheckBox* m_autoGainCheck = nullptr;
++	QCheckBox* m_sketchCheck = nullptr;
++	QDoubleSpinBox* m_tiltSpin = nullptr;
++	QDoubleSpinBox* m_exciterSpin = nullptr;
++	QDoubleSpinBox* m_outGainSpin = nullptr;
++
++	// Selected band inspector
++	QComboBox* m_shapeCombo = nullptr;
++	QComboBox* m_slopeCombo = nullptr;
++	QComboBox* m_placementCombo = nullptr;
++	QDoubleSpinBox* m_freqSpin = nullptr;
++	QDoubleSpinBox* m_gainSpin = nullptr;
++	QDoubleSpinBox* m_qSpin = nullptr;
++	QCheckBox* m_dynCheck = nullptr;
++	QDoubleSpinBox* m_dynRangeSpin = nullptr;
++	QDoubleSpinBox* m_dynThreshSpin = nullptr;
++	QCheckBox* m_spectralCheck = nullptr;
++	QCheckBox* m_soloCheck = nullptr;
++	QCheckBox* m_muteCheck = nullptr;
++	QPushButton* m_deleteBandBtn = nullptr;
++};
++
++} // namespace gui
++} // namespace lmms
++
++#endif // LMMS_GUI_SPECTRALQ4_DIALOG_H
+--- a/plugins/SpectralQ4/SpectralQ4Dialog.cpp
++++ b/plugins/SpectralQ4/SpectralQ4Dialog.cpp
+@@ -0,0 +1,639 @@
++/*
++ * SpectralQ4Dialog.cpp - modern obsidian/cyan/lime/violet UI for SpectralQ4
++ *
++ * Pure ASCII string literals inside tr() for safe Windows 10 MSVC compilation.
++ */
++
++#include "SpectralQ4Dialog.h"
++#include "SpectralQ4Controls.h"
++#include "SpectralQ4Effect.h"
++
++#include <QCheckBox>
++#include <QComboBox>
++#include <QDoubleSpinBox>
++#include <QGridLayout>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QLinearGradient>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QPushButton>
++#include <QTimer>
++#include <QVBoxLayout>
++#include <QWheelEvent>
++
++#include <algorithm>
++#include <cmath>
++
++namespace lmms::gui
++{
++
++namespace
++{
++constexpr double kMinDisplayFreq = 20.0;
++constexpr double kMaxDisplayFreq = 20000.0;
++constexpr double kMinDisplayDb = -24.0;
++constexpr double kMaxDisplayDb = 24.0;
++constexpr double kHitRadiusPx = 11.0;
++
++QColor bandAccentColor(std::size_t idx)
++{
++	static const QColor kPalette[6] = {
++		QColor(0, 229, 255),   // electric cyan
++		QColor(168, 255, 62),  // acid lime
++		QColor(165, 110, 255), // neon violet
++		QColor(255, 178, 56),  // warm amber
++		QColor(255, 92, 168),  // magenta pulse
++		QColor(84, 245, 198),  // mint teal
++	};
++	return kPalette[idx % 6];
++}
++} // namespace
++
++SpectralQ4CurveWidget::SpectralQ4CurveWidget(SpectralQ4Controls* controls, QWidget* parent)
++	: QWidget(parent)
++	, m_controls(controls)
++{
++	setMinimumSize(680, 290);
++	setMouseTracking(true);
++}
++
++void SpectralQ4CurveWidget::setSelectedBand(int index)
++{
++	if (index >= 0 && static_cast<std::size_t>(index) < spectralq4::kMaxBands)
++	{
++		m_selectedBand = index;
++		update();
++	}
++}
++
++void SpectralQ4CurveWidget::setSketchMode(bool enabled)
++{
++	m_sketchMode = enabled;
++	m_sketching = false;
++	m_sketchPoints.clear();
++	setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
++	update();
++}
++
++double SpectralQ4CurveWidget::xToFreq(double x) const
++{
++	const double norm = std::clamp(x / std::max(1.0, static_cast<double>(width())), 0.0, 1.0);
++	return kMinDisplayFreq * std::pow(kMaxDisplayFreq / kMinDisplayFreq, norm);
++}
++
++double SpectralQ4CurveWidget::freqToX(double freq) const
++{
++	const double clamped = std::clamp(freq, kMinDisplayFreq, kMaxDisplayFreq);
++	const double norm = std::log(clamped / kMinDisplayFreq) / std::log(kMaxDisplayFreq / kMinDisplayFreq);
++	return norm * static_cast<double>(width());
++}
++
++double SpectralQ4CurveWidget::yToDb(double y) const
++{
++	const double norm = std::clamp(y / std::max(1.0, static_cast<double>(height())), 0.0, 1.0);
++	return kMaxDisplayDb - norm * (kMaxDisplayDb - kMinDisplayDb);
++}
++
++double SpectralQ4CurveWidget::dbToY(double db) const
++{
++	const double norm = (kMaxDisplayDb - std::clamp(db, kMinDisplayDb, kMaxDisplayDb))
++		/ (kMaxDisplayDb - kMinDisplayDb);
++	return norm * static_cast<double>(height());
++}
++
++int SpectralQ4CurveWidget::hitTestBand(const QPointF& pt) const
++{
++	const auto& dsp = m_controls->effect()->dsp();
++	int best = -1;
++	double bestDist = kHitRadiusPx;
++	for (std::size_t i = 0; i < spectralq4::kMaxBands; ++i)
++	{
++		const auto& b = dsp.bandParams(i);
++		if (!b.enabled)
++		{
++			continue;
++		}
++		const double bx = freqToX(b.freqHz);
++		const double by = dbToY((b.shape == spectralq4::FilterShape::LowCut
++			|| b.shape == spectralq4::FilterShape::HighCut
++			|| b.shape == spectralq4::FilterShape::Notch
++			|| b.shape == spectralq4::FilterShape::BandPass
++			|| b.shape == spectralq4::FilterShape::AllPass) ? 0.0 : b.gainDb);
++		const double dx = pt.x() - bx;
++		const double dy = pt.y() - by;
++		const double d = std::sqrt(dx * dx + dy * dy);
++		if (d < bestDist)
++		{
++			bestDist = d;
++			best = static_cast<int>(i);
++		}
++	}
++	return best;
++}
++
++void SpectralQ4CurveWidget::paintEvent(QPaintEvent*)
++{
++	QPainter p(this);
++	p.setRenderHint(QPainter::Antialiasing, true);
++
++	// Obsidian background gradient
++	QLinearGradient bg(0, 0, 0, height());
++	bg.setColorAt(0.0, QColor(11, 14, 21));
++	bg.setColorAt(1.0, QColor(7, 9, 14));
++	p.fillRect(rect(), bg);
++
++	// Grid lines (frequency & dB)
++	const double gridFreqs[] = {30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 16000};
++	QPen gridPen(QColor(42, 52, 72, 120), 1.0);
++	p.setPen(gridPen);
++	for (double f : gridFreqs)
++	{
++		const int x = static_cast<int>(freqToX(f));
++		p.drawLine(x, 0, x, height());
++		p.setPen(QColor(118, 134, 160));
++		const QString label = (f >= 1000.0) ? QString("%1k").arg(f / 1000.0, 0, 'g', 3)
++			: QString::number(static_cast<int>(f));
++		p.drawText(x + 3, height() - 6, label);
++		p.setPen(gridPen);
++	}
++	for (int db = -18; db <= 18; db += 6)
++	{
++		const int y = static_cast<int>(dbToY(static_cast<double>(db)));
++		p.setPen(db == 0 ? QPen(QColor(82, 102, 136, 175), 1.2) : gridPen);
++		p.drawLine(0, y, width(), y);
++	}
++
++	const auto& dsp = m_controls->effect()->dsp();
++
++	// Pre / Post FFT spectrum analyzer fill
++	auto drawSpectrum = [&](const std::array<float, spectralq4::kSpectrumBins>& spec, const QColor& col) {
++		QPainterPath path;
++		path.moveTo(0, height());
++		for (std::size_t bin = 1; bin < spectralq4::kSpectrumBins; ++bin)
++		{
++			const double freq = dsp.binToFreqHz(bin);
++			if (freq < kMinDisplayFreq || freq > kMaxDisplayFreq)
++			{
++				continue;
++			}
++			const double x = freqToX(freq);
++			const double norm = std::clamp((static_cast<double>(spec[bin]) + 84.0) / 84.0, 0.0, 1.0);
++			const double y = height() - norm * height() * 0.88;
++			path.lineTo(x, y);
++		}
++		path.lineTo(width(), height());
++		path.closeSubpath();
++		p.fillPath(path, col);
++	};
++	drawSpectrum(dsp.preSpectrumDb(), QColor(90, 110, 145, 42));
++	drawSpectrum(dsp.postSpectrumDb(), QColor(0, 229, 255, 58));
++
++	// Composite EQ response curve
++	QPainterPath curvePath;
++	QPainterPath fillPath;
++	const int w = std::max(1, width());
++	for (int px = 0; px <= w; px += 2)
++	{
++		const double freq = xToFreq(px);
++		const double magDb = dsp.computeCompositeMagnitudeDb(freq, true);
++		const double y = dbToY(magDb);
++		if (px == 0)
++		{
++			curvePath.moveTo(px, y);
++			fillPath.moveTo(px, dbToY(0.0));
++			fillPath.lineTo(px, y);
++		}
++		else
++		{
++			curvePath.lineTo(px, y);
++			fillPath.lineTo(px, y);
++		}
++	}
++	fillPath.lineTo(w, dbToY(0.0));
++	fillPath.closeSubpath();
++	p.fillPath(fillPath, QColor(0, 229, 255, 28));
++	p.setPen(QPen(QColor(0, 229, 255), 2.2));
++	p.drawPath(curvePath);
++
++	// Band nodes + dynamic gain rings
++	for (std::size_t i = 0; i < spectralq4::kMaxBands; ++i)
++	{
++		const auto& b = dsp.bandParams(i);
++		if (!b.enabled)
++		{
++			continue;
++		}
++		const QColor c = bandAccentColor(i);
++		const double x = freqToX(b.freqHz);
++		const double y = dbToY((b.shape == spectralq4::FilterShape::LowCut
++			|| b.shape == spectralq4::FilterShape::HighCut
++			|| b.shape == spectralq4::FilterShape::Notch
++			|| b.shape == spectralq4::FilterShape::BandPass
++			|| b.shape == spectralq4::FilterShape::AllPass) ? 0.0 : b.gainDb);
++
++		const bool selected = (static_cast<int>(i) == m_selectedBand);
++		if (b.dynamicEnabled || b.spectralEnabled)
++		{
++			const double dynDb = dsp.lastBandDynamicGainDb(i);
++			const double dynY = dbToY(b.gainDb + dynDb);
++			p.setPen(QPen(b.spectralEnabled ? QColor(168, 255, 62) : c, 1.8));
++			p.drawLine(QPointF(x, y), QPointF(x, dynY));
++			p.drawEllipse(QPointF(x, y), 10.5, 10.5);
++		}
++		p.setBrush(b.muted ? QColor(80, 80, 80) : c);
++		p.setPen(QPen(selected ? Qt::white : QColor(10, 12, 18), selected ? 2.2 : 1.2));
++		p.drawEllipse(QPointF(x, y), selected ? 7.0 : 5.5, selected ? 7.0 : 5.5);
++	}
++
++	// Freehand EQ Sketch overlay
++	if (m_sketching && m_sketchPoints.size() > 1)
++	{
++		QPainterPath sp;
++		sp.moveTo(m_sketchPoints[0]);
++		for (std::size_t i = 1; i < m_sketchPoints.size(); ++i)
++		{
++			sp.lineTo(m_sketchPoints[i]);
++		}
++		p.setPen(QPen(QColor(168, 255, 62), 2.4, Qt::DashLine));
++		p.drawPath(sp);
++	}
++}
++
++void SpectralQ4CurveWidget::mousePressEvent(QMouseEvent* event)
++{
++	const QPointF pt = event->pos();
++	if (m_sketchMode && event->button() == Qt::LeftButton)
++	{
++		m_sketching = true;
++		m_sketchPoints.clear();
++		m_sketchPoints.push_back(pt);
++		update();
++		return;
++	}
++
++	const int hit = hitTestBand(pt);
++	if (hit >= 0)
++	{
++		m_selectedBand = hit;
++		m_dragBand = hit;
++		emit bandSelected(hit);
++		update();
++	}
++}
++
++void SpectralQ4CurveWidget::mouseMoveEvent(QMouseEvent* event)
++{
++	const QPointF pt = event->pos();
++	if (m_sketchMode && m_sketching)
++	{
++		m_sketchPoints.push_back(pt);
++		update();
++		return;
++	}
++
++	if (m_dragBand >= 0)
++	{
++		auto bp = m_controls->effect()->dsp().bandParams(static_cast<std::size_t>(m_dragBand));
++		bp.freqHz = xToFreq(pt.x());
++		if (bp.shape != spectralq4::FilterShape::LowCut
++			&& bp.shape != spectralq4::FilterShape::HighCut
++			&& bp.shape != spectralq4::FilterShape::Notch
++			&& bp.shape != spectralq4::FilterShape::BandPass
++			&& bp.shape != spectralq4::FilterShape::AllPass)
++		{
++			bp.gainDb = yToDb(pt.y());
++		}
++		m_controls->effect()->syncBandToDsp(static_cast<std::size_t>(m_dragBand), bp);
++		emit bandChanged(m_dragBand);
++		update();
++	}
++}
++
++void SpectralQ4CurveWidget::mouseReleaseEvent(QMouseEvent*)
++{
++	if (m_sketchMode && m_sketching)
++	{
++		m_sketching = false;
++		if (m_sketchPoints.size() >= 2)
++		{
++			std::vector<double> freqs;
++			std::vector<double> gains;
++			freqs.reserve(m_sketchPoints.size());
++			gains.reserve(m_sketchPoints.size());
++			for (const auto& pt : m_sketchPoints)
++			{
++				freqs.push_back(xToFreq(pt.x()));
++				gains.push_back(yToDb(pt.y()));
++			}
++			m_controls->effect()->fitSketchCurve(freqs, gains);
++			emit bandSelected(0);
++		}
++		m_sketchPoints.clear();
++		update();
++		return;
++	}
++	m_dragBand = -1;
++}
++
++void SpectralQ4CurveWidget::mouseDoubleClickEvent(QMouseEvent* event)
++{
++	const QPointF pt = event->pos();
++	const int hit = hitTestBand(pt);
++	if (hit >= 0)
++	{
++		auto bp = m_controls->effect()->dsp().bandParams(static_cast<std::size_t>(hit));
++		bp.enabled = false;
++		m_controls->effect()->syncBandToDsp(static_cast<std::size_t>(hit), bp);
++		emit bandChanged(hit);
++		update();
++		return;
++	}
++
++	// Create a new band at double-click coordinates
++	auto& dsp = m_controls->effect()->dsp();
++	for (std::size_t i = 0; i < spectralq4::kMaxBands; ++i)
++	{
++		if (!dsp.bandParams(i).enabled)
++		{
++			spectralq4::BandParams bp;
++			bp.enabled = true;
++			bp.freqHz = xToFreq(pt.x());
++			bp.gainDb = yToDb(pt.y());
++			bp.q = 1.2;
++			m_controls->effect()->syncBandToDsp(i, bp);
++			m_selectedBand = static_cast<int>(i);
++			emit bandSelected(m_selectedBand);
++			update();
++			break;
++		}
++	}
++}
++
++void SpectralQ4CurveWidget::wheelEvent(QWheelEvent* event)
++{
++	auto bp = m_controls->effect()->dsp().bandParams(static_cast<std::size_t>(m_selectedBand));
++	if (!bp.enabled)
++	{
++		return;
++	}
++	const double delta = (event->angleDelta().y() > 0) ? 1.15 : (1.0 / 1.15);
++	bp.q = std::clamp(bp.q * delta, 0.05, 40.0);
++	m_controls->effect()->syncBandToDsp(static_cast<std::size_t>(m_selectedBand), bp);
++	emit bandChanged(m_selectedBand);
++	update();
++}
++
++SpectralQ4Dialog::SpectralQ4Dialog(SpectralQ4Controls* controls)
++	: EffectControlDialog(controls)
++	, m_controls(controls)
++{
++	setWindowTitle(tr("SpectralQ4 - 24-Band Dynamic / Spectral EQ"));
++	setStyleSheet("QWidget { background: #0f131b; color: #dbe6f5; font-size: 11px; }"
++				  "QComboBox, QDoubleSpinBox, QPushButton { background: #192131; border: 1px solid #2b3852; padding: 3px 6px; border-radius: 3px; }"
++				  "QPushButton:hover { border-color: #00e5ff; }");
++
++	auto* root = new QVBoxLayout(this);
++	root->setContentsMargins(8, 8, 8, 8);
++	root->setSpacing(6);
++
++	// Top global bar
++	auto* topBar = new QHBoxLayout();
++	m_modeCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::ProcessingMode::LinearPhase); ++i)
++	{
++		m_modeCombo->addItem(QString::fromUtf8(spectralq4::modeName(static_cast<spectralq4::ProcessingMode>(i))), i);
++	}
++
++	m_charCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::CharacterMode::Warm); ++i)
++	{
++		m_charCombo->addItem(QString::fromUtf8(spectralq4::characterName(static_cast<spectralq4::CharacterMode>(i))), i);
++	}
++
++	m_presetCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::QuickPreset::MasteringTilt); ++i)
++	{
++		m_presetCombo->addItem(QString::fromUtf8(spectralq4::presetName(static_cast<spectralq4::QuickPreset>(i))), i);
++	}
++
++	m_autoGainCheck = new QCheckBox(tr("Auto-Gain"), this);
++	m_sketchCheck = new QCheckBox(tr("EQ Sketch"), this);
++
++	m_tiltSpin = new QDoubleSpinBox(this);
++	m_tiltSpin->setRange(-6.0, 6.0);
++	m_tiltSpin->setSingleStep(0.2);
++	m_tiltSpin->setSuffix(tr(" dB"));
++
++	m_exciterSpin = new QDoubleSpinBox(this);
++	m_exciterSpin->setRange(0.0, 1.0);
++	m_exciterSpin->setSingleStep(0.05);
++
++	m_outGainSpin = new QDoubleSpinBox(this);
++	m_outGainSpin->setRange(-36.0, 36.0);
++	m_outGainSpin->setSingleStep(0.5);
++	m_outGainSpin->setSuffix(tr(" dB"));
++
++	topBar->addWidget(new QLabel(tr("Mode:"), this));
++	topBar->addWidget(m_modeCombo);
++	topBar->addWidget(new QLabel(tr("Char:"), this));
++	topBar->addWidget(m_charCombo);
++	topBar->addWidget(new QLabel(tr("Preset:"), this));
++	topBar->addWidget(m_presetCombo);
++	topBar->addWidget(m_autoGainCheck);
++	topBar->addWidget(m_sketchCheck);
++	topBar->addWidget(new QLabel(tr("Tilt:"), this));
++	topBar->addWidget(m_tiltSpin);
++	topBar->addWidget(new QLabel(tr("Exciter:"), this));
++	topBar->addWidget(m_exciterSpin);
++	topBar->addWidget(new QLabel(tr("Out:"), this));
++	topBar->addWidget(m_outGainSpin);
++	root->addLayout(topBar);
++
++	// Interactive spectrum / EQ curve
++	m_curveWidget = new SpectralQ4CurveWidget(m_controls, this);
++	root->addWidget(m_curveWidget, 1);
++
++	// Bottom selected-band inspector
++	auto* insp = new QGridLayout();
++	m_shapeCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::FilterShape::AllPass); ++i)
++	{
++		m_shapeCombo->addItem(QString::fromUtf8(spectralq4::shapeName(static_cast<spectralq4::FilterShape>(i))), i);
++	}
++	m_slopeCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::Slope::dB96); ++i)
++	{
++		m_slopeCombo->addItem(QString::fromUtf8(spectralq4::slopeName(static_cast<spectralq4::Slope>(i))), i);
++	}
++	m_placementCombo = new QComboBox(this);
++	for (int i = 0; i <= static_cast<int>(spectralq4::StereoPlacement::Side); ++i)
++	{
++		m_placementCombo->addItem(QString::fromUtf8(spectralq4::placementName(static_cast<spectralq4::StereoPlacement>(i))), i);
++	}
++
++	m_freqSpin = new QDoubleSpinBox(this);
++	m_freqSpin->setRange(10.0, 22000.0);
++	m_freqSpin->setSuffix(tr(" Hz"));
++
++	m_gainSpin = new QDoubleSpinBox(this);
++	m_gainSpin->setRange(-36.0, 36.0);
++	m_gainSpin->setSingleStep(0.5);
++	m_gainSpin->setSuffix(tr(" dB"));
++
++	m_qSpin = new QDoubleSpinBox(this);
++	m_qSpin->setRange(0.05, 40.0);
++	m_qSpin->setSingleStep(0.1);
++
++	m_dynCheck = new QCheckBox(tr("Dyn EQ"), this);
++	m_dynRangeSpin = new QDoubleSpinBox(this);
++	m_dynRangeSpin->setRange(-30.0, 30.0);
++	m_dynRangeSpin->setSuffix(tr(" dB"));
++	m_dynThreshSpin = new QDoubleSpinBox(this);
++	m_dynThreshSpin->setRange(-60.0, 0.0);
++	m_dynThreshSpin->setValue(-18.0);
++	m_dynThreshSpin->setSuffix(tr(" dB"));
++
++	m_spectralCheck = new QCheckBox(tr("Spectral"), this);
++	m_soloCheck = new QCheckBox(tr("Solo"), this);
++	m_muteCheck = new QCheckBox(tr("Mute"), this);
++	m_deleteBandBtn = new QPushButton(tr("Remove Band"), this);
++
++	insp->addWidget(new QLabel(tr("Shape:"), this), 0, 0);
++	insp->addWidget(m_shapeCombo, 0, 1);
++	insp->addWidget(new QLabel(tr("Slope:"), this), 0, 2);
++	insp->addWidget(m_slopeCombo, 0, 3);
++	insp->addWidget(new QLabel(tr("Stereo:"), this), 0, 4);
++	insp->addWidget(m_placementCombo, 0, 5);
++	insp->addWidget(new QLabel(tr("Freq:"), this), 0, 6);
++	insp->addWidget(m_freqSpin, 0, 7);
++	insp->addWidget(new QLabel(tr("Gain:"), this), 0, 8);
++	insp->addWidget(m_gainSpin, 0, 9);
++	insp->addWidget(new QLabel(tr("Q:"), this), 0, 10);
++	insp->addWidget(m_qSpin, 0, 11);
++
++	insp->addWidget(m_dynCheck, 1, 0);
++	insp->addWidget(new QLabel(tr("Range:"), this), 1, 1);
++	insp->addWidget(m_dynRangeSpin, 1, 2);
++	insp->addWidget(new QLabel(tr("Thresh:"), this), 1, 3);
++	insp->addWidget(m_dynThreshSpin, 1, 4);
++	insp->addWidget(m_spectralCheck, 1, 5);
++	insp->addWidget(m_soloCheck, 1, 6);
++	insp->addWidget(m_muteCheck, 1, 7);
++	insp->addWidget(m_deleteBandBtn, 1, 10, 1, 2);
++	root->addLayout(insp);
++
++	connect(m_curveWidget, &SpectralQ4CurveWidget::bandSelected, this, &SpectralQ4Dialog::refreshInspector);
++	connect(m_curveWidget, &SpectralQ4CurveWidget::bandChanged, this, &SpectralQ4Dialog::refreshInspector);
++	connect(m_sketchCheck, &QCheckBox::toggled, m_curveWidget, &SpectralQ4CurveWidget::setSketchMode);
++
++	connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SpectralQ4Dialog::applyGlobalBar);
++	connect(m_charCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SpectralQ4Dialog::applyGlobalBar);
++	connect(m_autoGainCheck, &QCheckBox::toggled, this, &SpectralQ4Dialog::applyGlobalBar);
++	connect(m_tiltSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyGlobalBar);
++	connect(m_exciterSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyGlobalBar);
++	connect(m_outGainSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyGlobalBar);
++
++	connect(m_presetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
++		if (m_updatingUi) { return; }
++		m_controls->effect()->applyPreset(static_cast<spectralq4::QuickPreset>(idx));
++		refreshInspector();
++		m_curveWidget->update();
++	});
++
++	connect(m_shapeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_slopeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_placementCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_freqSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_gainSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_qSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_dynCheck, &QCheckBox::toggled, this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_dynRangeSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_dynThreshSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_spectralCheck, &QCheckBox::toggled, this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_soloCheck, &QCheckBox::toggled, this, &SpectralQ4Dialog::applyInspectorToBand);
++	connect(m_muteCheck, &QCheckBox::toggled, this, &SpectralQ4Dialog::applyInspectorToBand);
++
++	connect(m_deleteBandBtn, &QPushButton::clicked, this, [this]() {
++		const auto idx = static_cast<std::size_t>(m_curveWidget->selectedBand());
++		auto bp = m_controls->effect()->dsp().bandParams(idx);
++		bp.enabled = false;
++		m_controls->effect()->syncBandToDsp(idx, bp);
++		refreshInspector();
++		m_curveWidget->update();
++	});
++
++	m_refreshTimer = new QTimer(this);
++	connect(m_refreshTimer, &QTimer::timeout, m_curveWidget, QOverload<>::of(&QWidget::update));
++	m_refreshTimer->start(33); // ~30 fps analyzer refresh
++
++	refreshInspector();
++}
++
++void SpectralQ4Dialog::refreshInspector()
++{
++	m_updatingUi = true;
++	const auto& dsp = m_controls->effect()->dsp();
++	const auto& g = dsp.globalParams();
++	m_modeCombo->setCurrentIndex(static_cast<int>(g.mode));
++	m_charCombo->setCurrentIndex(static_cast<int>(g.character));
++	m_autoGainCheck->setChecked(g.autoGain);
++	m_tiltSpin->setValue(g.globalTiltDb);
++	m_exciterSpin->setValue(g.harmonicExciter);
++	m_outGainSpin->setValue(g.outputGainDb);
++
++	const auto& bp = dsp.bandParams(static_cast<std::size_t>(m_curveWidget->selectedBand()));
++	m_shapeCombo->setCurrentIndex(static_cast<int>(bp.shape));
++	m_slopeCombo->setCurrentIndex(static_cast<int>(bp.slope));
++	m_placementCombo->setCurrentIndex(static_cast<int>(bp.placement));
++	m_freqSpin->setValue(bp.freqHz);
++	m_gainSpin->setValue(bp.gainDb);
++	m_qSpin->setValue(bp.q);
++	m_dynCheck->setChecked(bp.dynamicEnabled);
++	m_dynRangeSpin->setValue(bp.dynamicRangeDb);
++	m_dynThreshSpin->setValue(bp.dynamicThresholdDb);
++	m_spectralCheck->setChecked(bp.spectralEnabled);
++	m_soloCheck->setChecked(bp.solo);
++	m_muteCheck->setChecked(bp.muted);
++	m_updatingUi = false;
++}
++
++void SpectralQ4Dialog::applyInspectorToBand()
++{
++	if (m_updatingUi) { return; }
++	const auto idx = static_cast<std::size_t>(m_curveWidget->selectedBand());
++	auto bp = m_controls->effect()->dsp().bandParams(idx);
++	bp.enabled = true;
++	bp.shape = static_cast<spectralq4::FilterShape>(m_shapeCombo->currentData().toInt());
++	bp.slope = static_cast<spectralq4::Slope>(m_slopeCombo->currentData().toInt());
++	bp.placement = static_cast<spectralq4::StereoPlacement>(m_placementCombo->currentData().toInt());
++	bp.freqHz = m_freqSpin->value();
++	bp.gainDb = m_gainSpin->value();
++	bp.q = m_qSpin->value();
++	bp.dynamicEnabled = m_dynCheck->isChecked();
++	bp.dynamicRangeDb = m_dynRangeSpin->value();
++	bp.dynamicThresholdDb = m_dynThreshSpin->value();
++	bp.dynamicAutoThreshold = false;
++	bp.spectralEnabled = m_spectralCheck->isChecked();
++	bp.solo = m_soloCheck->isChecked();
++	bp.muted = m_muteCheck->isChecked();
++	m_controls->effect()->syncBandToDsp(idx, bp);
++	m_curveWidget->update();
++}
++
++void SpectralQ4Dialog::applyGlobalBar()
++{
++	if (m_updatingUi) { return; }
++	spectralq4::GlobalParams g;
++	g.mode = static_cast<spectralq4::ProcessingMode>(m_modeCombo->currentData().toInt());
++	g.character = static_cast<spectralq4::CharacterMode>(m_charCombo->currentData().toInt());
++	g.autoGain = m_autoGainCheck->isChecked();
++	g.globalTiltDb = m_tiltSpin->value();
++	g.harmonicExciter = m_exciterSpin->value();
++	g.outputGainDb = m_outGainSpin->value();
++	m_controls->effect()->syncGlobalToDsp(g);
++	m_curveWidget->update();
++}
++
++} // namespace lmms::gui
+--- a/.github/workflows/build-windows.yml
++++ b/.github/workflows/build-windows.yml
+@@ -0,0 +1,93 @@
++name: Build LMMS MIDISketch + SpectralQ4 (Windows 10 x64)
++
++on:
++  workflow_dispatch:
++  push:
++    branches: [ master, main ]
++    paths:
++      - 'include/MidiSketch*.h'
++      - 'src/core/MidiSketch.cpp'
++      - 'src/gui/editors/MidiSketchDialog.cpp'
++      - 'include/PianoRoll.h'
++      - 'src/gui/editors/PianoRoll.cpp'
++      - 'src/core/CMakeLists.txt'
++      - 'src/gui/CMakeLists.txt'
++      - 'cmake/modules/PluginList.cmake'
++      - 'plugins/SpectralQ4/**'
++      - '.github/workflows/build-windows.yml'
++
++jobs:
++  windows-10-x64-msvc:
++    name: Windows 10 x64 (MSVC + Qt6)
++    runs-on: windows-2022
++    env:
++      CCACHE_MAXSIZE: 0
++      CCACHE_NOCOMPRESS: 1
++    steps:
++      - name: Check out repository
++        uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++          submodules: recursive
++
++      - name: Cache vcpkg dependencies
++        id: cache-deps
++        uses: actions/cache@v4
++        with:
++          key: vcpkg-msvc-x86_64-${{ hashFiles('vcpkg.json') }}
++          restore-keys: |
++            vcpkg-msvc-x86_64-
++          path: build\vcpkg_installed
++
++      - name: Install tools
++        run: choco install ccache -y
++
++      - name: Install Qt6
++        uses: jurplel/install-qt-action@v4
++        with:
++          version: '6.8.*'
++          arch: 'win64_msvc2022_64'
++          archives: qtbase qtsvg qttools
++          cache: true
++
++      - name: Set up MSVC x64 developer environment
++        uses: ilammy/msvc-dev-cmd@v1
++        with:
++          arch: x64
++
++      - name: Configure (CMake + Ninja + vcpkg)
++        run: |
++          mkdir build -Force
++          cmake -S . `
++            -B build `
++            -G Ninja `
++            --toolchain C:/vcpkg/scripts/buildsystems/vcpkg.cmake `
++            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
++            -DTARGET_UARCH=official `
++            -DWANT_QT6=ON `
++            -DUSE_COMPILE_CACHE=ON `
++            -DVCPKG_TARGET_TRIPLET="x64-windows" `
++            -DVCPKG_HOST_TRIPLET="x64-windows" `
++            -DVCPKG_MANIFEST_INSTALL="${{ env.should_install_manifest }}"
++        env:
++          should_install_manifest: ${{ steps.cache-deps.outputs.cache-hit == 'true' && 'NO' || 'YES' }}
++
++      - name: Build LMMS
++        run: cmake --build build
++
++      - name: Run MIDISketch & SpectralQ4 standalone unit tests
++        shell: cmd
++        run: |
++          cl /std:c++17 /O2 /EHsc /W4 /WX /DNOMINMAX /DMIDISKETCH_STANDALONE /Iinclude src\core\MidiSketch.cpp tests\midisketch_unit_test.cpp /Fe:build\midisketch_unit_test.exe
++          build\midisketch_unit_test.exe
++          cl /std:c++17 /O2 /EHsc /W4 /WX /DNOMINMAX /D_USE_MATH_DEFINES /DMIDISKETCH_STANDALONE /Iplugins\SpectralQ4 plugins\SpectralQ4\SpectralQ4Dsp.cpp tests\spectralq4_unit_test.cpp /Fe:build\spectralq4_unit_test.exe
++          build\spectralq4_unit_test.exe
++
++      - name: Package Windows installer (.exe)
++        run: cmake --build build --target package
++
++      - name: Upload Windows installer artifact
++        uses: actions/upload-artifact@v4
++        with:
++          name: lmms-midisketch-spectralq4-windows10-x64
++          path: build\lmms-*.exe
+--- a/tests/midisketch_unit_test.cpp
++++ b/tests/midisketch_unit_test.cpp
+@@ -0,0 +1,147 @@
++#include "MidiSketch.h"
++
++#include <cassert>
++#include <iostream>
++#include <vector>
++
++using namespace lmms::midisketch;
++
++int main()
++{
++	int passed = 0;
++
++	// 1. Scale snapping & pitch membership
++	assert(isPitchInScale(48, 0, ScaleType::Major));   // C in C major
++	assert(!isPitchInScale(49, 0, ScaleType::Major));  // C# not in C major
++	assert(isPitchInScale(snapKeyToScale(49, 0, ScaleType::Major), 0, ScaleType::Major));
++	assert(isPitchInScale(snapKeyToScale(54, 9, ScaleType::NaturalMinor), 9, ScaleType::NaturalMinor));
++	++passed;
++
++	// 2. Chord building & voice leading
++	auto triad = buildChord(0, 9, ScaleType::NaturalMinor, 4, ChordType::Triad); // A minor triad
++	assert(triad.size() == 3);
++	auto seventh = buildChord(0, 0, ScaleType::Major, 4, ChordType::Seventh);
++	assert(seventh.size() == 4);
++	auto power = buildChord(0, 2, ScaleType::NaturalMinor, 3, ChordType::Power);
++	assert(power.size() == 3);
++	auto vl = applyVoiceLeading(triad, buildChord(4, 9, ScaleType::NaturalMinor, 5, ChordType::Triad));
++	assert(vl.size() == 3);
++	++passed;
++
++	// 3. Chord progression generator (with strum & voice leading)
++	ChordProgressionParams cp;
++	cp.rootPitchClass = 9; // A
++	cp.scale = ScaleType::NaturalMinor;
++	cp.preset = ProgressionPreset::DarkTrap;
++	cp.chordType = ChordType::Triad;
++	cp.bars = 4;
++	cp.octave = 4;
++	cp.voiceLeading = true;
++	cp.strumTicks = 4;
++	cp.velocity = 100;
++	auto chords = generateChordProgression(cp, kDefaultTicksPerBar);
++	assert(chords.size() == 12); // 4 bars * 3 notes
++	assert(chords[0].pos == 0);
++	assert(chords[1].pos == 4);
++	assert(chords[2].pos == 8);
++	for (const auto& n : chords)
++	{
++		assert(n.key >= kMinMidiKey && n.key <= kMaxMidiKey);
++		assert(isPitchInScale(n.key, cp.rootPitchClass, cp.scale));
++		assert(n.volume >= kMinLmmsVolume && n.volume <= kMaxLmmsVolume);
++	}
++	++passed;
++
++	// 4. Melody, Bassline, Arp determinism & scale lock
++	MelodySketchParams mp;
++	mp.rootPitchClass = 9;
++	mp.scale = ScaleType::NaturalMinor;
++	mp.bars = 4;
++	mp.octave = 5;
++	mp.density = 0.75f;
++	mp.syncopation = 0.4f;
++	mp.seed = 2026u;
++
++	for (auto mode : {SketchMode::Melody, SketchMode::Bassline, SketchMode::Arp, SketchMode::CounterMelody})
++	{
++		mp.mode = mode;
++		auto a = generateMelodySketch(mp, chords, kDefaultTicksPerBar);
++		auto b = generateMelodySketch(mp, chords, kDefaultTicksPerBar);
++		assert(!a.empty());
++		assert(a.size() == b.size());
++		for (std::size_t i = 0; i < a.size(); ++i)
++		{
++			assert(a[i].pos == b[i].pos);
++			assert(a[i].key == b[i].key);
++			assert(a[i].length == b[i].length);
++			assert(isPitchInScale(a[i].key, mp.rootPitchClass, mp.scale));
++		}
++	}
++	++passed;
++
++	// 5. Humanize
++	auto hum = chords;
++	HumanizeParams hp;
++	hp.timingJitterTicks = 4;
++	hp.velocityJitter = 15;
++	hp.seed = 99u;
++	humanizeNotes(hum, hp);
++	assert(hum.size() == chords.size());
++	bool changed = false;
++	for (std::size_t i = 0; i < hum.size(); ++i)
++	{
++		assert(hum[i].pos >= 0);
++		assert(hum[i].volume >= kMinLmmsVolume && hum[i].volume <= kMaxLmmsVolume);
++		if (hum[i].pos != chords[i].pos || hum[i].volume != chords[i].volume)
++		{
++			changed = true;
++		}
++	}
++	assert(changed);
++	++passed;
++
++	// 6. Chop / Roll (1/16 and 1/32)
++	std::vector<SketchNote> oneBar{{0, 192, 60, 100, 0}};
++	auto chopped16 = chopNotes(oneBar, ChopDivision::Sixteenth, 192);
++	assert(chopped16.size() == 16);
++	assert(chopped16[0].length == 12);
++	auto chopped32 = chopNotes(oneBar, ChopDivision::ThirtySecond, 192);
++	assert(chopped32.size() == 32);
++	assert(chopped32[0].length == 6);
++	++passed;
++
++	// 7. Invert in scale
++	std::vector<SketchNote> inv{{0, 24, 64, 100, 0}, {24, 24, 60, 100, 0}};
++	invertNotes(inv, 60, 0, ScaleType::Major);
++	assert(isPitchInScale(inv[0].key, 0, ScaleType::Major));
++	assert(inv[0].key < 60);
++	assert(inv[1].key == 60);
++	++passed;
++
++	// 8. Retrograde / Reverse
++	std::vector<SketchNote> ret{{0, 24, 60, 100, 0}, {24, 48, 67, 100, 0}};
++	retrogradeNotes(ret);
++	assert(ret[0].pos == 0 && ret[0].length == 48 && ret[0].key == 67);
++	assert(ret[1].pos == 48 && ret[1].length == 24 && ret[1].key == 60);
++	++passed;
++
++	// 9. Legato
++	std::vector<SketchNote> leg{{0, 12, 60, 100, 0}, {48, 12, 62, 100, 0}};
++	legatoNotes(leg, 96);
++	assert(leg[0].length == 48);
++	assert(leg[1].length == 48);
++	++passed;
++
++	// 10. Randomize velocity & octave bounce
++	randomizeVelocity(leg, 70, 130, 123u);
++	for (const auto& n : leg)
++	{
++		assert(n.volume >= 70 && n.volume <= 130);
++	}
++	octaveBounce(leg, 1.0f, 1, 123u);
++	assert(leg[0].key == 72 && leg[1].key == 74);
++	++passed;
++
++	std::cout << "ALL " << passed << "/10 MIDISketch C++17 unit test groups PASSED!\n";
++	return 0;
++}
+--- a/tests/spectralq4_unit_test.cpp
++++ b/tests/spectralq4_unit_test.cpp
+@@ -0,0 +1,231 @@
++#include "SpectralQ4Dsp.h"
++
++#include <cassert>
++#include <cmath>
++#include <iostream>
++#include <vector>
++
++using namespace lmms::spectralq4;
++
++namespace
++{
++constexpr double kPi = 3.14159265358979323846;
++constexpr double kSampleRate = 48000.0;
++
++void fillSine(std::vector<float>& bufL, std::vector<float>& bufR, double freqHz, float amp)
++{
++	for (std::size_t i = 0; i < bufL.size(); ++i)
++	{
++		const float s = amp * static_cast<float>(std::sin(2.0 * kPi * freqHz * static_cast<double>(i) / kSampleRate));
++		bufL[i] = s;
++		bufR[i] = s;
++	}
++}
++
++double rms(const std::vector<float>& buf, std::size_t start = 0)
++{
++	double acc = 0.0;
++	const std::size_t count = buf.size() - start;
++	for (std::size_t i = start; i < buf.size(); ++i)
++	{
++		acc += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
++	}
++	return std::sqrt(acc / static_cast<double>(count));
++}
++
++bool allFinite(const std::vector<float>& buf)
++{
++	for (float x : buf)
++	{
++		if (!std::isfinite(x))
++		{
++			return false;
++		}
++	}
++	return true;
++}
++} // namespace
++
++int main()
++{
++	int passed = 0;
++
++	// 1. Bell accuracy at center frequency (+6 dB)
++	{
++		SpectralQ4Dsp dsp;
++		dsp.prepare(kSampleRate);
++		BandParams bp;
++		bp.enabled = true;
++		bp.shape = FilterShape::Bell;
++		bp.freqHz = 1000.0;
++		bp.gainDb = 6.0;
++		bp.q = 1.2;
++		dsp.setBandParams(0, bp);
++
++		const double magCenter = dsp.computeBandMagnitudeDb(0, 1000.0, true);
++		assert(std::abs(magCenter - 6.0) < 0.2);
++		const double magLow = dsp.computeBandMagnitudeDb(0, 50.0, true);
++		assert(std::abs(magLow) < 0.3);
++		++passed;
++	}
++
++	// 2. LowCut steepness from 6 to 96 dB/oct (no NaNs/Infs)
++	{
++		double prevAtten = 0.0;
++		for (auto sl : {Slope::dB6, Slope::dB12, Slope::dB24, Slope::dB48, Slope::dB96})
++		{
++			SpectralQ4Dsp dsp;
++			dsp.prepare(kSampleRate);
++			BandParams bp;
++			bp.enabled = true;
++			bp.shape = FilterShape::LowCut;
++			bp.slope = sl;
++			bp.freqHz = 200.0;
++			bp.q = 0.707;
++			dsp.setBandParams(0, bp);
++
++			const double magBelow = dsp.computeBandMagnitudeDb(0, 50.0, false);
++			assert(std::isfinite(magBelow));
++			assert(magBelow < -5.0);
++			assert(magBelow <= prevAtten + 1.0); // monotonically steeper cut
++			prevAtten = magBelow;
++		}
++		++passed;
++	}
++
++	// 3. All 10 filter shapes stable under audio processing
++	{
++		for (int s = 0; s <= static_cast<int>(FilterShape::AllPass); ++s)
++		{
++			SpectralQ4Dsp dsp;
++			dsp.prepare(kSampleRate);
++			BandParams bp;
++			bp.enabled = true;
++			bp.shape = static_cast<FilterShape>(s);
++			bp.freqHz = 800.0;
++			bp.gainDb = 4.5;
++			bp.q = 1.0;
++			dsp.setBandParams(0, bp);
++
++			std::vector<float> l(512), r(512);
++			fillSine(l, r, 800.0, 0.4f);
++			dsp.processBlock(l.data(), r.data(), l.size());
++			assert(allFinite(l) && allFinite(r));
++		}
++		++passed;
++	}
++
++	// 4. Mid / Side routing isolation
++	{
++		SpectralQ4Dsp dsp;
++		dsp.prepare(kSampleRate);
++		BandParams bp;
++		bp.enabled = true;
++		bp.shape = FilterShape::Bell;
++		bp.placement = StereoPlacement::Side;
++		bp.freqHz = 1000.0;
++		bp.gainDb = -18.0;
++		bp.q = 1.0;
++		dsp.setBandParams(0, bp);
++
++		// Pure mono signal (Side == 0) should be unaffected by a Side-only cut
++		std::vector<float> l(1024), r(1024);
++		fillSine(l, r, 1000.0, 0.5f);
++		const double inRms = rms(l, 256);
++		dsp.processBlock(l.data(), r.data(), l.size());
++		const double outRms = rms(l, 256);
++		assert(std::abs(outRms - inRms) < 0.02);
++		++passed;
++	}
++
++	// 5. Dynamic EQ & Spectral Dynamics gain reduction on loud bursts
++	{
++		SpectralQ4Dsp dsp;
++		dsp.prepare(kSampleRate);
++		BandParams bp;
++		bp.enabled = true;
++		bp.shape = FilterShape::Bell;
++		bp.freqHz = 1000.0;
++		bp.gainDb = 0.0;
++		bp.q = 1.5;
++		bp.dynamicEnabled = true;
++		bp.dynamicRangeDb = -12.0;
++		bp.dynamicAutoThreshold = false;
++		bp.dynamicThresholdDb = -24.0;
++		bp.spectralEnabled = true;
++		bp.spectralAmount = 0.7;
++		dsp.setBandParams(0, bp);
++
++		std::vector<float> l(4096), r(4096);
++		fillSine(l, r, 1000.0, 0.8f);
++		dsp.processBlock(l.data(), r.data(), l.size());
++		assert(allFinite(l) && allFinite(r));
++		assert(dsp.lastBandDynamicGainDb(0) < -1.0);
++		++passed;
++	}
++
++	// 6. Processing modes (Zero Latency, Natural Phase, Linear Phase) & Character modes
++	{
++		for (auto mode : {ProcessingMode::ZeroLatency, ProcessingMode::NaturalPhase, ProcessingMode::LinearPhase})
++		{
++			for (auto ch : {CharacterMode::Clean, CharacterMode::Subtle, CharacterMode::Warm})
++			{
++				SpectralQ4Dsp dsp;
++				dsp.prepare(kSampleRate);
++				GlobalParams g;
++				g.mode = mode;
++				g.character = ch;
++				g.harmonicExciter = 0.25;
++				dsp.setGlobalParams(g);
++				dsp.applyQuickPreset(QuickPreset::RiddimMetallicTame);
++
++				std::vector<float> l(1024), r(1024);
++				fillSine(l, r, 2400.0, 0.5f);
++				dsp.processBlock(l.data(), r.data(), l.size());
++				assert(allFinite(l) && allFinite(r));
++			}
++		}
++		++passed;
++	}
++
++	// 7. Auto-Gain loudness compensation & EQ Sketch band fitting
++	{
++		SpectralQ4Dsp dsp;
++		dsp.prepare(kSampleRate);
++		GlobalParams g;
++		g.autoGain = true;
++		dsp.setGlobalParams(g);
++		BandParams bp;
++		bp.enabled = true;
++		bp.shape = FilterShape::Bell;
++		bp.freqHz = 1000.0;
++		bp.gainDb = 12.0;
++		bp.q = 1.0;
++		dsp.setBandParams(0, bp);
++
++		std::vector<float> l(4096), r(4096);
++		fillSine(l, r, 1000.0, 0.25f);
++		dsp.processBlock(l.data(), r.data(), l.size());
++		assert(dsp.autoGainCompensationDb() < -1.0);
++
++		dsp.fitBandsFromSketchCurve({30.0, 200.0, 1000.0, 8000.0}, {-18.0, 2.5, -3.0, 4.0}, 4);
++		assert(dsp.bandParams(0).enabled && dsp.bandParams(0).shape == FilterShape::LowCut);
++		assert(dsp.bandParams(3).enabled);
++		++passed;
++	}
++
++	// 8. FFT analyzer updates & masking index sanity
++	{
++		SpectralQ4Dsp dsp;
++		dsp.prepare(kSampleRate);
++		std::vector<float> l(2048), r(2048);
++		fillSine(l, r, 1000.0, 0.5f);
++		dsp.processBlock(l.data(), r.data(), l.size());
++		const double maskSelf = SpectralQ4Dsp::computeMaskingIndex(dsp.preSpectrumDb(), dsp.postSpectrumDb());
++		assert(maskSelf > 0.7 && maskSelf <= 1.0);
++		++passed;
++	}
++
++	std::cout << "ALL " << passed << "/8 SpectralQ4 DSP C++17 unit test groups PASSED!\n";
++	return 0;
++}
