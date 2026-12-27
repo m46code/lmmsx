@@ -1,93 +1,36 @@
-name: Build LMMS MIDISketch + SpectralQ4 (Windows 10 x64)
+name: Build LMMS Overlay (Windows 10 x64)
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ master, main ]
-    paths:
-      - 'include/MidiSketch*.h'
-      - 'src/core/MidiSketch.cpp'
-      - 'src/gui/editors/MidiSketchDialog.cpp'
-      - 'include/PianoRoll.h'
-      - 'src/gui/editors/PianoRoll.cpp'
-      - 'src/core/CMakeLists.txt'
-      - 'src/gui/CMakeLists.txt'
-      - 'cmake/modules/PluginList.cmake'
-      - 'plugins/SpectralQ4/**'
-      - '.github/workflows/build-windows.yml'
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
-  windows-10-x64-msvc:
-    name: Windows 10 x64 (MSVC + Qt6)
-    runs-on: windows-2022
-    env:
-      CCACHE_MAXSIZE: 0
-      CCACHE_NOCOMPRESS: 1
+  build-windows:
+    name: Windows 10 x64 (MSVC)
+    runs-on: windows-latest
+
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: recursive
-
-      - name: Cache vcpkg dependencies
-        id: cache-deps
-        uses: actions/cache@v4
-        with:
-          key: vcpkg-msvc-x86_64-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            vcpkg-msvc-x86_64-
-          path: build\vcpkg_installed
-
-      - name: Install tools
-        run: choco install ccache -y
-
-      - name: Install Qt6
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.*'
-          arch: 'win64_msvc2022_64'
-          archives: qtbase qtsvg qttools
-          cache: true
 
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
 
-      - name: Configure (CMake + Ninja + vcpkg)
-        run: |
-          mkdir build -Force
-          cmake -S . `
-            -B build `
-            -G Ninja `
-            --toolchain C:/vcpkg/scripts/buildsystems/vcpkg.cmake `
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
-            -DTARGET_UARCH=official `
-            -DWANT_QT6=ON `
-            -DUSE_COMPILE_CACHE=ON `
-            -DVCPKG_TARGET_TRIPLET="x64-windows" `
-            -DVCPKG_HOST_TRIPLET="x64-windows" `
-            -DVCPKG_MANIFEST_INSTALL="${{ env.should_install_manifest }}"
-        env:
-          should_install_manifest: ${{ steps.cache-deps.outputs.cache-hit == 'true' && 'NO' || 'YES' }}
+      - name: Configure (CMake + Ninja)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build LMMS
-        run: cmake --build build
+      - name: Build all targets
+        run: cmake --build build --config Release
 
-      - name: Run MIDISketch & SpectralQ4 standalone unit tests
-        shell: cmd
-        run: |
-          cl /std:c++17 /O2 /EHsc /W4 /WX /DNOMINMAX /DMIDISKETCH_STANDALONE /Iinclude src\core\MidiSketch.cpp tests\midisketch_unit_test.cpp /Fe:build\midisketch_unit_test.exe
-          build\midisketch_unit_test.exe
-          cl /std:c++17 /O2 /EHsc /W4 /WX /DNOMINMAX /D_USE_MATH_DEFINES /DMIDISKETCH_STANDALONE /Iplugins\SpectralQ4 plugins\SpectralQ4\SpectralQ4Dsp.cpp tests\spectralq4_unit_test.cpp /Fe:build\spectralq4_unit_test.exe
-          build\spectralq4_unit_test.exe
+      - name: Run all unit tests
+        run: ctest --test-dir build --output-on-failure
 
-      - name: Package Windows installer (.exe)
-        run: cmake --build build --target package
-
-      - name: Upload Windows installer artifact
+      - name: Upload built executables
         uses: actions/upload-artifact@v4
         with:
-          name: lmms-midisketch-spectralq4-windows10-x64
-          path: build\lmms-*.exe
+          name: lmms-overlay-windows10-x64
+          path: build/*.exe
